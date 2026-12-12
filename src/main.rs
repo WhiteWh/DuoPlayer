@@ -18,12 +18,14 @@ fn log_time() -> f64 {
     START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64()
 }
 
+mod api;
 mod app;
 mod decoder;
 mod export;
 mod i18n;
 mod icon_render;
 mod layers;
+mod net;
 mod project;
 mod render;
 #[cfg(debug_assertions)]
@@ -32,6 +34,7 @@ mod settings;
 mod stream;
 mod text_render;
 mod theme;
+mod update;
 mod widgets;
 
 use std::path::PathBuf;

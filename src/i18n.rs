@@ -234,6 +234,46 @@ strings! {
     export_failed: "Could not export the video", "Не удалось экспортировать видео";
     mp4_filter: "MP4 video", "Видео MP4";
     export_nothing: "Open at least one video to export.", "Откройте хотя бы одно видео для экспорта.";
+    // Help: updates, AI agents, license, support
+    help_tip: "Help: shortcuts, updates, AI agents, license", "Справка: клавиши, обновления, ИИ-агенты, лицензия";
+    updates: "Updates", "Обновления";
+    current_version: "Version {}", "Версия {}";
+    checking: "Checking for updates…", "Проверяю обновления…";
+    up_to_date: "This is the latest version.", "Это последняя версия.";
+    update_available: "DuoPlayer {} is available", "Доступен DuoPlayer {}";
+    update_button: "Update to {}", "Обновить до {}";
+    downloading: "Downloading the update… {}%", "Загружаю обновление… {}%";
+    update_installed: "Version {} is installed and starts with the next launch.", "Версия {} установлена и запустится при следующем старте.";
+    update_failed: "Could not update: {}", "Не удалось обновить: {}";
+    update_error: "Update failed", "Обновление не удалось";
+    install_update: "Install and restart", "Установить и перезапустить";
+    restart_update: "Restart to update", "Перезапустить с обновлением";
+    check_updates: "Check for updates", "Проверить обновления";
+    all_releases: "All versions", "Все версии";
+    whats_new: "What's new", "Что нового";
+    auto_update: "Check for updates at startup", "Проверять обновления при запуске";
+    agents: "AI agents", "ИИ-агенты";
+    agents_text: "An AI agent (Claude Code, Codex and the like) can read your comments with their frames and screenshots, wait until you send them, reply with its own comments and reload the video after it renders a new version. It uses duo.exe, which comes with DuoPlayer.",
+        "ИИ-агент (Claude Code, Codex и подобные) может забирать ваши комментарии с привязкой к кадрам и скриншотами, ждать, пока вы их отправите, отвечать своими комментариями и перезагружать видео, когда отрендерит новую версию. Для этого у него есть duo.exe, который идёт вместе с DuoPlayer.";
+    agents_port: "Waiting for agents at {}", "Ждёт агентов на {}";
+    agents_off: "Agents cannot connect: turned off below.", "Агенты не могут подключиться: выключено ниже.";
+    copy_agent: "Copy instructions for the agent", "Скопировать инструкцию для агента";
+    copy_agent_tip: "Paste them into the chat with your agent", "Вставьте её в чат с агентом";
+    api_setting: "Let AI agents connect (only from this computer)", "Разрешить подключение ИИ-агентов (только с этого компьютера)";
+    send_agent: "Send to agent", "Отправить агенту";
+    send_agent_tip: "Hand your comments to the AI agent: it gets them with duo wait --sent", "Передать комментарии ИИ-агенту: он получит их через duo wait --sent";
+    sent: "Sent", "Отправлено";
+    copied: "Copied", "Скопировано";
+    copy: "Copy", "Копировать";
+    license: "License", "Лицензия";
+    license_text: "DuoPlayer is free software under the GNU General Public License, version 3 or later: you may use, study, share and change it. It comes with no warranty.",
+        "DuoPlayer — свободная программа под лицензией GNU GPL версии 3 или новее: её можно использовать, изучать, распространять и изменять. Поставляется без гарантий.";
+    license_name: "GNU GPL v3", "GNU GPL v3";
+    source_code: "Source code", "Исходный код";
+    support: "Support DuoPlayer", "Поддержать DuoPlayer";
+    support_text: "DuoPlayer is free. If it saves you time at work, please consider a donation in crypto tokens: it keeps the project going.",
+        "DuoPlayer бесплатен. Если он экономит вам время в работе, поддержите проект донатом в криптотокенах — это помогает ему развиваться.";
+    support_addresses: "Donation addresses", "Адреса для донатов";
 }
 
 #[cfg(test)]

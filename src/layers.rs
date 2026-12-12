@@ -53,6 +53,9 @@ pub struct Layer {
     pub visible: bool,
     #[serde(default)]
     pub marks: Vec<Mark>,
+    /// Who made it: empty for the user, else an AI agent's name.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub author: String,
 }
 
 fn yes() -> bool {

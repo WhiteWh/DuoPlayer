@@ -284,6 +284,65 @@ fn run(inputs: &[Option<Input>; 2], s: &Settings, progress: &Progress) -> Result
     Ok(())
 }
 
+/// Which layers a still shows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Overlay {
+    All,
+    None,
+    Only(u64),
+}
+
+/// Frame `frame` of a video as an RGB image, `height` pixels high (None: its own size), with
+/// its layers drawn as in an export. Runs on the calling thread, which must have COM and
+/// Media Foundation started.
+pub fn still(input: &Input, frame: i64, height: Option<usize>, overlay: Overlay) -> Result<(usize, usize, Vec<u8>), ExportError> {
+    let info = &input.info;
+    let frame = frame.clamp(0, info.last_frame());
+    let (dw, dh) = input.display_size();
+    let h = height.map_or(dh, |h| h.clamp(16, MAX_H) as f32);
+    let (w, h) = (even(dw * h / dh), even(h));
+    let mut track = Track::open(input)?;
+    let t = info.frame_time(frame);
+    track.src.seek(t)?;
+    track.advance(t)?;
+    let mut canvas = vec![0u8; w * h * 4];
+    let rect = [0.0, 0.0, w as f32, h as f32];
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 16);
+    if let Some(pic) = track.picture()? {
+        blit(pic, &mut canvas, w, h, rect, 1.0, threads);
+    }
+    let shown = track.cur.as_ref().map_or(frame, |c| info.frame_index(c.pts));
+    if overlay != Overlay::None {
+        let mut text = crate::text_render::TextRenderer::new();
+        let pick = |l: &&Layer| match overlay {
+            Overlay::Only(id) => l.id == id && shown >= l.from && shown <= l.to,
+            _ => l.shown_at(shown),
+        };
+        for layer in input.layers.iter().filter(pick) {
+            let marks: Vec<&Mark> = layer.marks.iter().filter(|m| m.tool != Tool::Text).collect();
+            crate::layers::rasterize(&marks, &mut canvas, w, h, rect);
+            for m in layer.marks.iter().filter(|m| m.tool == Tool::Text) {
+                text.draw(m, &mut canvas, w, h, rect);
+            }
+        }
+    }
+    let rgb = canvas.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
+    Ok((w, h, rgb))
+}
+
+/// An RGB image as PNG.
+pub fn png(w: usize, h: usize, rgb: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut enc = ::png::Encoder::new(&mut out, w as u32, h as u32);
+    enc.set_color(::png::ColorType::Rgb);
+    enc.set_depth(::png::BitDepth::Eight);
+    enc.set_compression(::png::Compression::Fast);
+    if let Ok(mut writer) = enc.write_header() {
+        let _ = writer.write_image_data(rgb);
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Pixels
 // ---------------------------------------------------------------------------
@@ -599,6 +658,7 @@ mod tests {
                 Mark { tool: Tool::Rect, points: vec![[0.5, 0.5], [0.9, 0.9]], color: [255, 0, 0, 255], width: 0.02, text: String::new() },
                 Mark { tool: Tool::Text, points: vec![[0.05, 0.05]], color: [255, 255, 0, 255], width: 0.05, text: "Comment\nline 2".into() },
             ],
+            author: String::new(),
         }];
         let fps = fps_fraction(ia.info.fps);
         let out = dir.join("duo-export-a.mp4");

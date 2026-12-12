@@ -166,7 +166,7 @@ impl LayersState {
     }
 
     /// Saves the layers for undo, before a change.
-    fn checkpoint(&mut self) {
+    pub(super) fn checkpoint(&mut self) {
         self.undo.push(self.list.clone());
         if self.undo.len() > UNDO_DEPTH {
             self.undo.remove(0);
@@ -389,7 +389,7 @@ impl App {
             Target::New { from, to } => {
                 let id = self.layers.next_id;
                 self.layers.next_id += 1;
-                self.layers.list.push(Layer { id, slot, name: String::new(), from, to, visible: true, marks: Vec::new() });
+                self.layers.list.push(Layer { id, slot, name: String::new(), from, to, visible: true, marks: Vec::new(), author: String::new() });
                 self.layers.scroll_to = Some(id);
                 Some(id)
             }
@@ -803,7 +803,7 @@ impl App {
         self.layers.checkpoint();
         let id = self.layers.next_id;
         self.layers.next_id += 1;
-        self.layers.list.push(Layer { id, slot, name: String::new(), from: frame, to, visible: true, marks: Vec::new() });
+        self.layers.list.push(Layer { id, slot, name: String::new(), from: frame, to, visible: true, marks: Vec::new(), author: String::new() });
         self.layers.active = Some(id);
         self.layers.scroll_to = Some(id);
         self.layers.list_open = true;
@@ -896,6 +896,23 @@ impl App {
                     }
                 }
             });
+        }
+        // An agent is around: the user can hand the comments over.
+        if self.agent_active() && n > 0 {
+            let sent = self.agent.sent_at.is_some_and(|t| t.elapsed().as_secs_f32() < 3.0);
+            let label = if sent { tr.sent } else { tr.send_agent };
+            let g = ui.painter().layout_no_wrap(label.to_owned(), semibold(12.0), ACCENT_TEXT);
+            let w = g.size().x + 20.0;
+            let right = (span.0 - 10.0).max(plus.right() + 8.0 + w);
+            let r = Rect::from_min_size(pos2(right - w, hr.center().y - 11.0), vec2(w, 22.0));
+            let resp = ui.interact(r, Id::unique("send-to-agent"), Sense::click());
+            let p = ui.painter();
+            p.rect_filled(r, 6.0, if resp.hovered() { ACCENT.gamma_multiply(0.32) } else { ACCENT.gamma_multiply(0.2) });
+            p.galley(r.center() - g.size() / 2.0, g, ACCENT_TEXT);
+            if resp.on_hover_text(tr.send_agent_tip).on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                self.send_to_agent();
+            }
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
         }
         let hint_rect = Rect::from_min_max(pos2(span.0, hr.top()), pos2(span.1, hr.bottom()));
         if n == 0 {

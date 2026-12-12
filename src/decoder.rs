@@ -20,7 +20,7 @@ use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::Variant::VARIANT;
-use windows::core::{GUID, HSTRING, Interface};
+use windows::core::{GUID, Interface};
 
 /// Media Foundation time unit (100 ns) per second.
 const HNS: f64 = 10_000_000.0;
@@ -595,7 +595,16 @@ impl Source {
             let attrs = attrs.unwrap();
             attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)?;
             let reader = match source {
-                MediaSource::File(path) => MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), &attrs)?,
+                // Through our own stream, which lets other programs write the file meanwhile:
+                // a new version can be rendered over it and reloaded.
+                MediaSource::File(path) => {
+                    let len = std::fs::metadata(path)
+                        .map_err(|e| windows::core::Error::from(windows::core::HRESULT::from_win32(e.raw_os_error().unwrap_or(2) as u32)))?
+                        .len();
+                    let name = source.name();
+                    let stream = crate::stream::region_byte_stream(path, 0, len, &name)?;
+                    MFCreateSourceReaderFromByteStream(&stream, &attrs)?
+                }
                 MediaSource::Region { file, offset, length, name } => {
                     let stream = crate::stream::region_byte_stream(file, *offset, *length, name)?;
                     MFCreateSourceReaderFromByteStream(&stream, &attrs)?

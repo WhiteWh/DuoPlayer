@@ -1,5 +1,7 @@
 //! Application state, playback clock and layout.
 
+mod about;
+mod agent;
 mod chrome;
 mod draw;
 mod export_ui;
@@ -176,6 +178,13 @@ pub struct App {
     layers: draw::LayersState,
     export: export_ui::ExportState,
     chrome: chrome::Chrome,
+    agent: agent::AgentState,
+    updater: crate::update::Updater,
+    /// Start the new version once the window closes.
+    restart: bool,
+    help_open: bool,
+    /// When the agent instructions or an address were copied, to say so.
+    copied: Option<(&'static str, Instant)>,
     /// A message box: title and text.
     message: Option<(String, String)>,
 
@@ -217,10 +226,26 @@ impl App {
             layers: Default::default(),
             export: Default::default(),
             chrome: Default::default(),
+            agent: Default::default(),
+            updater: Default::default(),
+            restart: false,
+            help_open: false,
+            copied: None,
             message: None,
             #[cfg(debug_assertions)]
             script: crate::script::Script::from_env(),
         };
+        crate::update::cleanup();
+        #[cfg(debug_assertions)]
+        let scripted = app.script.is_some();
+        #[cfg(not(debug_assertions))]
+        let scripted = false;
+        if !app.settings.api_off {
+            app.agent.api = crate::api::Api::start(&cc.egui_ctx);
+        }
+        if !app.settings.no_update_check && (!scripted || std::env::var_os("DUO_FAKE_VERSION").is_some()) {
+            app.updater.check(&cc.egui_ctx, true);
+        }
         app.layers.list_open = !app.settings.layers_collapsed;
         app.layers.list_height = app.settings.layer_list_height;
         app.project.saved = Some(app.snapshot());
@@ -256,6 +281,7 @@ impl App {
     fn modal_open(&self) -> bool {
         self.pending_drop.is_some()
             || self.message.is_some()
+            || self.help_open
             || self.project.modal_open()
             || self.export.modal_open()
     }
@@ -681,11 +707,20 @@ impl eframe::App for App {
         self.handle_drops(ctx);
         self.shortcuts(ctx);
         self.poll_jobs(ctx);
+        self.api_sync(ctx);
         self.tick(ctx);
         self.update_title(ctx);
         #[cfg(debug_assertions)]
         if let Some(script) = &self.script {
             script.keep_alive(ctx);
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Stop serving agents before the new version starts and takes the port.
+        self.agent.api = None;
+        if self.restart {
+            crate::update::restart(self.restart_args());
         }
     }
 
@@ -720,6 +755,7 @@ impl eframe::App for App {
         self.project_modals(&ctx);
         self.export_modals(&ctx);
         self.message_box(&ctx);
+        self.help_window(&ctx);
         self.chrome.edge_cursor(&ctx);
 
         let after = (self.t, self.playing, self.slots.each_ref().map(|s| (s.start, s.end, s.speed)));
@@ -819,6 +855,7 @@ impl App {
             self.help_button(ui);
             self.settings_button(ui);
             ui.add_space(6.0);
+            self.update_button(ui);
             let any = self.slots.iter().any(|s| s.video.is_some());
             ui.add_enabled_ui(any, |ui| {
                 if widgets::icon_button(ui, Icon::Swap, 32.0, tr.swap_tip).clicked() {
@@ -833,31 +870,6 @@ impl App {
             if widgets::toggle_button(ui, Icon::Draw, tr.draw, self.layers.open).on_hover_text(tr.draw_tip).clicked() {
                 self.layers.open = !self.layers.open;
             }
-        });
-    }
-
-    fn help_button(&self, ui: &mut Ui) {
-        let tr = self.tr();
-        let (r, resp) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
-        let p = ui.painter();
-        if resp.hovered() {
-            p.rect_filled(r, 7.0, FIELD_HOVER);
-        }
-        widgets::paint_icon(p, r.center(), 8.0, Icon::Help, if resp.hovered() { TEXT } else { TEXT_DIM });
-        resp.on_hover_ui(|ui| {
-            ui.set_max_width(340.0);
-            ui.label(RichText::new(tr.help).font(semibold(14.0)).color(TEXT));
-            ui.add_space(4.0);
-            egui::Grid::new("keys").num_columns(2).spacing([14.0, 4.0]).show(ui, |ui| {
-                for line in tr.shortcuts.lines() {
-                    let (k, d) = line.split_once('\t').unwrap_or((line, ""));
-                    ui.label(RichText::new(k).font(semibold(13.0)).color(TEXT));
-                    ui.label(RichText::new(d).color(TEXT_DIM));
-                    ui.end_row();
-                }
-            });
-            ui.add_space(4.0);
-            ui.label(RichText::new(tr.drop_help).color(TEXT_DIM));
         });
     }
 

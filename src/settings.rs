@@ -20,6 +20,10 @@ pub struct Settings {
     pub layers_collapsed: bool,
     /// Height of the list of layers (0: three rows).
     pub layer_list_height: f32,
+    /// Do not look for updates at startup.
+    pub no_update_check: bool,
+    /// Do not let AI agents connect (the local API is off).
+    pub api_off: bool,
 }
 
 fn file() -> Option<PathBuf> {
