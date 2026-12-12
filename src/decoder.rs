@@ -1,0 +1,1107 @@
+//! Video decoding through Windows Media Foundation (Source Reader).
+//!
+//! Every opened video gets its own decoder thread that fills a frame cache: decoded NV12
+//! pictures ordered by time, kept within a memory budget. The UI publishes the media time it
+//! wants ("desired") and shows the cached frame covering it, so stepping and scrubbing over
+//! anything already decoded is instant in both directions. The thread decodes whatever is
+//! needed next: the frame at `desired` when it is missing (seeking only when it is far away),
+//! otherwise a short read-ahead for playback. While an exact frame is still being decoded the
+//! UI shows the nearest cached one, so scrubbing never freezes the picture. Colour conversion
+//! happens on the GPU (see `render.rs`).
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use eframe::egui;
+use windows::Win32::Media::MediaFoundation::*;
+use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::System::Variant::VARIANT;
+use windows::core::{GUID, HSTRING, Interface};
+
+/// Media Foundation time unit (100 ns) per second.
+const HNS: f64 = 10_000_000.0;
+/// Tolerance used when comparing timestamps, seconds.
+const EPS: f64 = 1e-4;
+/// A forward jump shorter than this is decoded through instead of seeking.
+const DECODE_THROUGH: f64 = 2.0;
+/// Decoded read-ahead kept in front of the playhead, seconds.
+const LOOKAHEAD: f64 = 1.0;
+/// While the exact frame is decoding, a cached frame at most this far away stands in for it.
+const NEAR: f64 = 2.5;
+
+/// Where a video's bytes come from.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MediaSource {
+    File(PathBuf),
+    /// A byte range inside another file: a video embedded in a project.
+    Region { file: PathBuf, offset: u64, length: u64, name: String },
+}
+
+impl MediaSource {
+    /// File name shown to the user.
+    pub fn name(&self) -> String {
+        match self {
+            Self::File(p) => p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned()),
+            Self::Region { name, .. } => name.clone(),
+        }
+    }
+}
+
+/// Why a video could not be opened (the UI words it in the current language).
+#[derive(Clone, Debug)]
+pub enum VideoError {
+    NotFound,
+    Unsupported,
+    NoDecoder,
+    NoVideo,
+    Other(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct VideoInfo {
+    pub width: usize,
+    pub height: usize,
+    /// Display aspect ratio (width / height), pixel aspect ratio included.
+    pub aspect: f32,
+    pub duration: f64,
+    pub fps: f64,
+    pub codec: String,
+    /// Time of the first frame: not always 0 (Media Foundation ignores the MP4 edit list, so
+    /// streams with B-frames start a frame or two late). Frame numbers count from it.
+    pub first_pts: f64,
+}
+
+impl VideoInfo {
+    pub fn frame_dur(&self) -> f64 {
+        if self.fps > 0.0 { 1.0 / self.fps } else { 1.0 / 30.0 }
+    }
+
+    /// Number of the frame shown at `pts` (0 = first frame).
+    pub fn frame_index(&self, pts: f64) -> i64 {
+        ((pts - self.first_pts) / self.frame_dur() + 0.5).floor().max(0.0) as i64
+    }
+
+    /// Number of the last frame.
+    pub fn last_frame(&self) -> i64 {
+        (((self.duration - self.first_pts) / self.frame_dur()).round() as i64 - 1).max(0)
+    }
+
+    /// Start time of frame `n`.
+    pub fn frame_time(&self, n: i64) -> f64 {
+        self.first_pts + n as f64 * self.frame_dur()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Matrix {
+    Bt601,
+    Bt709,
+    Bt2020,
+}
+
+/// How the YUV samples of a picture map to RGB.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ColorSpace {
+    pub matrix: Matrix,
+    pub full_range: bool,
+}
+
+/// Recycles plane buffers so that every frame does not page-fault fresh memory.
+#[derive(Default)]
+pub struct BufferPool {
+    free: Mutex<Vec<Vec<u8>>>,
+}
+
+impl BufferPool {
+    /// Free buffers kept for reuse, in bytes. Steady decoding recycles one frame at a time.
+    const KEEP_BYTES: usize = 64 << 20;
+
+    fn take(&self, len: usize) -> Vec<u8> {
+        let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = free.iter().position(|b| b.capacity() >= len && b.capacity() <= len + len / 4) {
+            let mut b = free.swap_remove(i);
+            b.clear();
+            return b;
+        }
+        drop(free);
+        Vec::with_capacity(len)
+    }
+
+    fn give(&self, buf: Vec<u8>) {
+        if buf.capacity() == 0 {
+            return;
+        }
+        let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+        let kept: usize = free.iter().map(Vec::capacity).sum();
+        if kept + buf.capacity() <= Self::KEEP_BYTES {
+            free.push(buf);
+        }
+    }
+}
+
+/// A decoded picture in NV12: a full-size luma plane and a half-size
+/// interleaved Cb/Cr plane, both tightly packed.
+pub struct Picture {
+    pub width: usize,
+    pub height: usize,
+    pub y: Vec<u8>,
+    pub uv: Vec<u8>,
+    pub color: ColorSpace,
+    pool: Arc<BufferPool>,
+}
+
+impl Picture {
+    /// Size of the chroma plane in Cb/Cr pairs.
+    pub fn chroma_size(&self) -> (usize, usize) {
+        (self.width.div_ceil(2), self.height.div_ceil(2))
+    }
+
+    fn bytes(&self) -> usize {
+        self.y.capacity() + self.uv.capacity()
+    }
+}
+
+impl Drop for Picture {
+    fn drop(&mut self) {
+        self.pool.give(std::mem::take(&mut self.y));
+        self.pool.give(std::mem::take(&mut self.uv));
+    }
+}
+
+/// A decoded frame: its time span in the file and the picture.
+#[derive(Clone)]
+pub struct Frame {
+    pub pts: f64,
+    pub dur: f64,
+    pub picture: Arc<Picture>,
+}
+
+// ---------------------------------------------------------------------------
+// Frame cache
+// ---------------------------------------------------------------------------
+
+/// Cache key: microseconds.
+fn key(t: f64) -> i64 {
+    (t * 1e6).round() as i64
+}
+
+struct Cache {
+    frames: BTreeMap<i64, Frame>,
+    bytes: usize,
+    budget: usize,
+    /// Timestamps of the first and last frame of the stream, once seen. The first frame does
+    /// not always start at 0 (B-frame delay); it is shown for any earlier time.
+    first: Option<f64>,
+    last: Option<f64>,
+}
+
+impl Cache {
+    fn new() -> Self {
+        Self { frames: BTreeMap::new(), bytes: 0, budget: cache_budget(), first: None, last: None }
+    }
+
+    fn at_or_before(&self, t: f64) -> Option<&Frame> {
+        self.frames.range(..=key(t + EPS)).next_back().map(|(_, f)| f)
+    }
+
+    fn after(&self, pts: f64) -> Option<&Frame> {
+        self.frames.range(key(pts) + 1..).next().map(|(_, f)| f)
+    }
+
+    fn is_last(&self, f: &Frame) -> bool {
+        self.last.is_some_and(|l| key(l) == key(f.pts))
+    }
+
+    /// The frame on screen at media time `t`, if it is decoded.
+    fn covering(&self, t: f64) -> Option<&Frame> {
+        if let Some(first) = self.first {
+            if t < first {
+                return self.frames.get(&key(first));
+            }
+        }
+        let f = self.at_or_before(t)?;
+        (self.is_last(f) || t < f.pts + f.dur).then_some(f)
+    }
+
+    /// The cached frame closest to `t`, within `NEAR`.
+    fn nearest(&self, t: f64) -> Option<&Frame> {
+        let before = self.at_or_before(t).map(|f| ((t - f.pts - f.dur).max(0.0), f));
+        let after = self.frames.range(key(t + EPS) + 1..).next().map(|(_, f)| (f.pts - t, f));
+        let best = match (before, after) {
+            (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+            (a, b) => a.or(b),
+        };
+        best.filter(|(d, _)| *d <= NEAR).map(|(_, f)| f)
+    }
+
+    /// End of the run of consecutive cached frames starting with the one covering `t`
+    /// (infinite when the run reaches the end of the stream).
+    fn run_end(&self, t: f64) -> f64 {
+        let Some(mut f) = self.covering(t) else { return t };
+        loop {
+            if self.is_last(f) {
+                return f64::INFINITY;
+            }
+            let end = f.pts + f.dur;
+            match self.after(f.pts) {
+                Some(n) if n.pts <= end + f.dur * 0.5 => f = n,
+                _ => return end,
+            }
+        }
+    }
+
+    /// Whether the decoded frames ahead of `t` already take half of the budget.
+    fn ahead_full(&self, t: f64) -> bool {
+        self.frames.range(key(t)..).map(|(_, f)| f.picture.bytes()).sum::<usize>() * 2 >= self.budget
+    }
+
+    fn contains(&self, pts: f64) -> bool {
+        self.frames.contains_key(&key(pts))
+    }
+
+    fn insert(&mut self, f: Frame) {
+        self.bytes += f.picture.bytes();
+        if let Some(old) = self.frames.insert(key(f.pts), f) {
+            self.bytes -= old.picture.bytes();
+        }
+    }
+
+    /// Drops the frames farthest from `t` until the cache fits its budget.
+    fn evict(&mut self, t: f64) {
+        while self.bytes > self.budget {
+            let (Some((&k0, f0)), Some((&k1, f1))) = (self.frames.first_key_value(), self.frames.last_key_value()) else {
+                break;
+            };
+            let (d0, d1) = (t - (f0.pts + f0.dur), f1.pts - t);
+            let (k, d) = if d0 >= d1 { (k0, d0) } else { (k1, d1) };
+            // Never the frame on screen (read-ahead is capped at half the budget anyway).
+            if d <= 0.0 {
+                break;
+            }
+            if let Some(f) = self.frames.remove(&k) {
+                self.bytes -= f.picture.bytes();
+            }
+        }
+    }
+}
+
+/// Memory for decoded frames per video: a 32nd of the RAM, between 160 and 384 MB. A short
+/// clip (960×600, 10 s at 60 fps) fits whole; 1080p keeps ~4 s, 4K ~1 s around the playhead.
+fn cache_budget() -> usize {
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut m = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    let ram = if unsafe { GlobalMemoryStatusEx(&mut m) }.is_ok() { m.ullTotalPhys as usize } else { 8 << 30 };
+    (ram / 32).clamp(160 << 20, 384 << 20)
+}
+
+// ---------------------------------------------------------------------------
+// UI handle
+// ---------------------------------------------------------------------------
+
+enum Status {
+    Opening,
+    Ready(VideoInfo),
+    Failed(VideoError),
+}
+
+struct State {
+    status: Status,
+    cache: Cache,
+    desired: f64,
+    quit: bool,
+    /// Reader seeks so far (diagnostics and tests).
+    seeks: u64,
+}
+
+struct Shared {
+    state: Mutex<State>,
+    cond: Condvar,
+    pool: Arc<BufferPool>,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// UI-side handle of a video being decoded.
+pub struct Video {
+    shared: Arc<Shared>,
+    /// The frame on screen.
+    shown: Option<Frame>,
+    /// Since when the frame for the requested time has been missing.
+    uncovered_since: Option<Instant>,
+    pub info: Option<VideoInfo>,
+    pub error: Option<VideoError>,
+}
+
+impl Video {
+    pub fn open(source: MediaSource, ctx: egui::Context) -> Self {
+        let shared = Arc::new(Shared {
+            state: Mutex::new(State { status: Status::Opening, cache: Cache::new(), desired: 0.0, quit: false, seeks: 0 }),
+            cond: Condvar::new(),
+            pool: Arc::new(BufferPool::default()),
+        });
+        let thread_shared = shared.clone();
+        let spawned = std::thread::Builder::new()
+            .name("decoder".into())
+            .spawn(move || decoder_thread(source, thread_shared, ctx));
+        let mut video = Self { shared, shown: None, uncovered_since: None, info: None, error: None };
+        if let Err(e) = spawned {
+            video.error = Some(VideoError::Other(e.to_string()));
+        }
+        video
+    }
+
+    /// Picks up the result of opening the file. Returns true when it changed.
+    pub fn poll_status(&mut self) -> bool {
+        if self.info.is_some() || self.error.is_some() {
+            return false;
+        }
+        match &self.shared.lock().status {
+            Status::Opening => false,
+            Status::Ready(info) => {
+                self.info = Some(info.clone());
+                true
+            }
+            Status::Failed(e) => {
+                self.error = Some(e.clone());
+                true
+            }
+        }
+    }
+
+    /// Asks for the frame at media time `desired`. Returns a frame when the picture to show
+    /// changed: the exact one if decoded, otherwise the nearest decoded one for now.
+    pub fn update(&mut self, desired: f64) -> Option<Frame> {
+        self.info.as_ref()?;
+        let (covering, pick) = {
+            let mut st = self.shared.lock();
+            if st.desired != desired {
+                st.desired = desired;
+                self.shared.cond.notify_all();
+            }
+            let covering = st.cache.covering(desired).cloned();
+            let pick = covering.clone().or_else(|| st.cache.nearest(desired).cloned());
+            (covering.is_some(), pick)
+        };
+        if covering {
+            self.uncovered_since = None;
+        } else {
+            self.uncovered_since.get_or_insert_with(Instant::now);
+        }
+        let f = pick?;
+        if self.shown.as_ref().is_some_and(|s| key(s.pts) == key(f.pts)) {
+            return None;
+        }
+        self.shown = Some(f.clone());
+        Some(f)
+    }
+
+    /// The frame for the requested time is still being decoded (playback waits for it,
+    /// but not forever).
+    pub fn waiting(&self) -> bool {
+        self.info.is_some() && self.uncovered_since.is_some_and(|t| t.elapsed() < Duration::from_millis(2500))
+    }
+
+    /// pts / duration of the frame on screen.
+    pub fn shown_frame(&self) -> Option<(f64, f64)> {
+        self.shown.as_ref().map(|f| (f.pts, f.dur))
+    }
+}
+
+impl Drop for Video {
+    fn drop(&mut self) {
+        let mut st = self.shared.lock();
+        st.quit = true;
+        self.shared.cond.notify_all();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Decoder thread
+// ---------------------------------------------------------------------------
+
+fn decoder_thread(source: MediaSource, shared: Arc<Shared>, ctx: egui::Context) {
+    unsafe {
+        let com = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        let mf = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).is_ok();
+        if let Err(e) = run(&source, &shared, &ctx) {
+            let mut st = shared.lock();
+            if matches!(st.status, Status::Opening) {
+                st.status = Status::Failed(classify(&e));
+            }
+        }
+        // Free the pictures on this thread, not in the UI.
+        let frames = std::mem::take(&mut shared.lock().cache.frames);
+        drop(frames);
+        ctx.request_repaint();
+        if mf {
+            let _ = MFShutdown();
+        }
+        if com {
+            CoUninitialize();
+        }
+    }
+}
+
+fn classify(e: &windows::core::Error) -> VideoError {
+    let code = e.code();
+    if code == MF_E_UNSUPPORTED_BYTESTREAM_TYPE {
+        VideoError::Unsupported
+    } else if code == MF_E_TOPO_CODEC_NOT_FOUND || code == MF_E_INVALIDMEDIATYPE {
+        VideoError::NoDecoder
+    } else if code == MF_E_INVALIDSTREAMNUMBER {
+        VideoError::NoVideo
+    } else if code.0 as u32 == 0x8007_0002 || code.0 as u32 == 0x8007_0003 {
+        VideoError::NotFound
+    } else {
+        let msg = e.message();
+        let msg = msg.trim();
+        VideoError::Other(if msg.is_empty() { format!("0x{:08X}", code.0 as u32) } else { format!("{msg} (0x{:08X})", code.0 as u32) })
+    }
+}
+
+const VIDEO_STREAM: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+
+/// Where the visible NV12 picture sits inside the decoder's buffers.
+struct Layout {
+    buf_h: usize,
+    stride: usize,
+    crop_x: usize,
+    crop_y: usize,
+    w: usize,
+    h: usize,
+    color: ColorSpace,
+}
+
+pub(crate) struct Source {
+    reader: IMFSourceReader,
+    native: IMFMediaType,
+    layout: Layout,
+    fps: f64,
+}
+
+unsafe fn read_ratio(t: &IMFMediaType, key: &GUID) -> Option<(u32, u32)> {
+    let v = unsafe { t.GetUINT64(key) }.ok()?;
+    let (a, b) = ((v >> 32) as u32, v as u32);
+    (a > 0 && b > 0).then_some((a, b))
+}
+
+unsafe fn read_aperture(t: &IMFMediaType) -> Option<(usize, usize, usize, usize)> {
+    let mut area = MFVideoArea::default();
+    let bytes = unsafe {
+        std::slice::from_raw_parts_mut(&mut area as *mut MFVideoArea as *mut u8, size_of::<MFVideoArea>())
+    };
+    unsafe { t.GetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, bytes, None) }.ok()?;
+    let (x, y) = (area.OffsetX.value.max(0) as usize, area.OffsetY.value.max(0) as usize);
+    let (w, h) = (area.Area.cx.max(0) as usize, area.Area.cy.max(0) as usize);
+    (w > 0 && h > 0).then_some((x, y, w, h))
+}
+
+unsafe fn read_color(types: &[&IMFMediaType], height: usize) -> ColorSpace {
+    let get = |key: &GUID| types.iter().find_map(|t| unsafe { t.GetUINT32(key) }.ok());
+    let matrix = match get(&MF_MT_YUV_MATRIX).map(|v| v as i32) {
+        Some(v) if v == MFVideoTransferMatrix_BT601.0 => Matrix::Bt601,
+        Some(v) if v == MFVideoTransferMatrix_BT709.0 => Matrix::Bt709,
+        Some(v) if v == MFVideoTransferMatrix_BT2020_10.0 || v == MFVideoTransferMatrix_BT2020_12.0 => Matrix::Bt2020,
+        _ if height >= 720 => Matrix::Bt709,
+        _ => Matrix::Bt601,
+    };
+    let full_range = get(&MF_MT_VIDEO_NOMINAL_RANGE).is_some_and(|v| v as i32 == MFNominalRange_0_255.0);
+    ColorSpace { matrix, full_range }
+}
+
+fn codec_name(subtype: &GUID) -> String {
+    let known = match *subtype {
+        s if s == MFVideoFormat_H264 => "H.264",
+        s if s == MFVideoFormat_HEVC => "HEVC",
+        s if s == MFVideoFormat_AV1 => "AV1",
+        s if s == MFVideoFormat_VP90 => "VP9",
+        s if s == MFVideoFormat_VP80 => "VP8",
+        s if s == MFVideoFormat_MP4V || s == MFVideoFormat_M4S2 || s == MFVideoFormat_MP43 => "MPEG-4",
+        s if s == MFVideoFormat_MPEG2 => "MPEG-2",
+        s if s == MFVideoFormat_WMV1 || s == MFVideoFormat_WMV2 || s == MFVideoFormat_WMV3 => "WMV",
+        s if s == MFVideoFormat_WVC1 => "VC-1",
+        s if s == MFVideoFormat_MJPG => "MJPEG",
+        s if s == MFVideoFormat_H263 => "H.263",
+        _ => "",
+    };
+    if !known.is_empty() {
+        return known.to_owned();
+    }
+    // Media Foundation video subtypes carry the FourCC in their first field.
+    let cc = subtype.data1.to_le_bytes();
+    if cc.iter().all(|b| b.is_ascii_graphic() || *b == b' ') {
+        String::from_utf8_lossy(&cc).trim().to_uppercase()
+    } else {
+        "?".to_owned()
+    }
+}
+
+/// Worker threads per video decoder (0 = the decoder's own choice).
+///
+/// The stock H.264 / HEVC decoders start one worker per logical CPU and keep frames in flight
+/// on each. Paused 4K H.264 with a full pipeline on a 32-thread CPU (i9-13980HX):
+/// default 854 MB / ~105 fps, 8 workers 590 MB / ~110 fps, 6 workers 519 MB / 97 fps,
+/// 4 workers 445 MB / 81 fps. Six keeps headroom for 4K60 up to 1.5x; seeks get faster too.
+pub static DECODER_THREADS: AtomicU32 = AtomicU32::new(6);
+
+unsafe fn limit_decoder_threads(reader: &IMFSourceReader) {
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get()) as u32;
+    let n = DECODER_THREADS.load(Ordering::Relaxed);
+    if n == 0 || n >= cpus {
+        return;
+    }
+    unsafe {
+        let Ok(ex) = reader.cast::<IMFSourceReaderEx>() else { return };
+        for i in 0..4 {
+            let mut mft: Option<IMFTransform> = None;
+            if ex.GetTransformForStream(VIDEO_STREAM, i, None, &mut mft).is_err() {
+                break;
+            }
+            if let Some(api) = mft.and_then(|m| m.cast::<ICodecAPI>().ok()) {
+                // VT_I4; the decoder rejects VT_UI4 with E_INVALIDARG.
+                let _ = api.SetValue(&CODECAPI_AVDecNumWorkerThreads, &VARIANT::from(n as i32));
+            }
+        }
+    }
+}
+
+/// One decoded sample, before conversion.
+pub(crate) struct Sample {
+    pub pts: f64,
+    pub dur: f64,
+    sample: IMFSample,
+}
+
+pub(crate) enum Read {
+    Frame(Sample),
+    /// Nothing this time (stream tick, gap); read again.
+    Again,
+    End,
+}
+
+impl Source {
+    pub(crate) unsafe fn open(source: &MediaSource) -> windows::core::Result<(Self, VideoInfo)> {
+        unsafe {
+            let mut attrs: Option<IMFAttributes> = None;
+            MFCreateAttributes(&mut attrs, 2)?;
+            let attrs = attrs.unwrap();
+            attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)?;
+            let reader = match source {
+                MediaSource::File(path) => MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), &attrs)?,
+                MediaSource::Region { file, offset, length, name } => {
+                    let stream = crate::stream::region_byte_stream(file, *offset, *length, name)?;
+                    MFCreateSourceReaderFromByteStream(&stream, &attrs)?
+                }
+            };
+
+            reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
+            reader.SetStreamSelection(VIDEO_STREAM, true)?;
+
+            let native = reader.GetNativeMediaType(VIDEO_STREAM, 0)?;
+            let codec = codec_name(&native.GetGUID(&MF_MT_SUBTYPE).unwrap_or_default());
+            let fps = read_ratio(&native, &MF_MT_FRAME_RATE).map(|(n, d)| n as f64 / d as f64).unwrap_or(0.0);
+            let par = read_ratio(&native, &MF_MT_PIXEL_ASPECT_RATIO)
+                .map(|(n, d)| n as f32 / d as f32)
+                .unwrap_or(1.0);
+
+            let out = MFCreateMediaType()?;
+            out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+            out.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
+            reader.SetCurrentMediaType(VIDEO_STREAM, None, &out)?;
+            limit_decoder_threads(&reader);
+
+            let duration = reader
+                .GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION)
+                .ok()
+                .and_then(|pv: PROPVARIANT| u64::try_from(&pv).ok())
+                .map(|d| d as f64 / HNS)
+                .unwrap_or(0.0);
+
+            let layout = Self::read_layout(&reader, &native)?;
+            let info = VideoInfo {
+                width: layout.w,
+                height: layout.h,
+                aspect: layout.w as f32 * par / layout.h.max(1) as f32,
+                duration,
+                fps,
+                codec,
+                first_pts: 0.0,
+            };
+            Ok((Self { reader, native, layout, fps }, info))
+        }
+    }
+
+    unsafe fn read_layout(reader: &IMFSourceReader, native: &IMFMediaType) -> windows::core::Result<Layout> {
+        unsafe {
+            let cur = reader.GetCurrentMediaType(VIDEO_STREAM)?;
+            let (bw, bh) = read_ratio(&cur, &MF_MT_FRAME_SIZE).ok_or_else(|| windows::core::Error::from(MF_E_INVALIDMEDIATYPE))?;
+            let (bw, bh) = (bw as usize, bh as usize);
+            let fits = |a: &(usize, usize, usize, usize)| a.0 + a.2 <= bw && a.1 + a.3 <= bh;
+            let crop = read_aperture(&cur)
+                .filter(fits)
+                .or_else(|| read_aperture(native).filter(fits))
+                .unwrap_or((0, 0, bw, bh));
+            let stride = cur
+                .GetUINT32(&MF_MT_DEFAULT_STRIDE)
+                .ok()
+                .map(|s| (s as i32).unsigned_abs() as usize)
+                .filter(|&s| s >= bw)
+                .unwrap_or(bw);
+            Ok(Layout {
+                buf_h: bh,
+                stride,
+                crop_x: crop.0 & !1,
+                crop_y: crop.1 & !1,
+                w: crop.2,
+                h: crop.3,
+                color: read_color(&[&cur, native], crop.3),
+            })
+        }
+    }
+
+    pub(crate) fn seek(&mut self, t: f64) -> windows::core::Result<()> {
+        let hns = (t.max(0.0) * HNS) as i64;
+        unsafe { self.reader.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(hns)) }
+    }
+
+    /// Decodes the next sample. `frame_dur` is used when the sample carries no duration.
+    pub(crate) fn read(&mut self, frame_dur: f64) -> windows::core::Result<Read> {
+        let mut flags = 0u32;
+        let mut ts = 0i64;
+        let mut sample: Option<IMFSample> = None;
+        unsafe { self.reader.ReadSample(VIDEO_STREAM, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample))? };
+        if flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
+            return Err(windows::core::Error::from(MF_E_INVALIDREQUEST));
+        }
+        if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
+            self.layout = unsafe { Self::read_layout(&self.reader, &self.native)? };
+        }
+        let Some(sample) = sample else {
+            return Ok(if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 { Read::End } else { Read::Again });
+        };
+        let dur = unsafe { sample.GetSampleDuration() }
+            .ok()
+            .filter(|d| *d > 0)
+            .map(|d| d as f64 / HNS)
+            .unwrap_or(frame_dur);
+        Ok(Read::Frame(Sample { pts: ts as f64 / HNS, dur, sample }))
+    }
+
+    /// Copies a decoded NV12 sample into a tightly packed picture.
+    pub(crate) fn convert(&self, s: &Sample, pool: &Arc<BufferPool>) -> windows::core::Result<Picture> {
+        unsafe {
+            let l = &self.layout;
+            let buffer = s.sample.GetBufferByIndex(0)?;
+            let mut scan0: *mut u8 = std::ptr::null_mut();
+            let mut pitch = 0i32;
+            let mut len: Option<usize> = None;
+            let mut locked_2d: Option<IMF2DBuffer> = None;
+            if let Ok(b2) = buffer.cast::<IMF2DBuffer2>() {
+                let mut start = std::ptr::null_mut();
+                let mut size = 0u32;
+                b2.Lock2DSize(MF2DBuffer_LockFlags_Read, &mut scan0, &mut pitch, &mut start, &mut size)?;
+                len = Some(size as usize - (scan0 as usize).saturating_sub(start as usize));
+                locked_2d = Some(b2.cast()?);
+            } else if let Ok(b2d) = buffer.cast::<IMF2DBuffer>() {
+                b2d.Lock2D(&mut scan0, &mut pitch)?;
+                locked_2d = Some(b2d);
+            } else {
+                let mut size = 0u32;
+                buffer.Lock(&mut scan0, None, Some(&mut size))?;
+                pitch = l.stride as i32;
+                len = Some(size as usize);
+            }
+
+            let result = (|| {
+                if pitch <= 0 || scan0.is_null() {
+                    return Err(windows::core::Error::from(MF_E_INVALIDMEDIATYPE));
+                }
+                let pitch = pitch as usize;
+                let (cw, ch) = (l.w.div_ceil(2), l.h.div_ceil(2));
+                // Luma rows of the padded height, then the chroma rows.
+                let mut buf_h = l.buf_h;
+                if let Some(len) = len {
+                    if pitch * (buf_h + buf_h.div_ceil(2)) > len {
+                        buf_h = (len / pitch) * 2 / 3;
+                    }
+                }
+                if l.crop_y + l.h > buf_h || l.crop_x + l.w > pitch || (l.crop_y / 2 + ch) * pitch + buf_h * pitch > len.unwrap_or(usize::MAX) {
+                    return Err(windows::core::Error::from(MF_E_INVALIDMEDIATYPE));
+                }
+                let mut y = pool.take(l.w * l.h);
+                for row in 0..l.h {
+                    let p = scan0.add((l.crop_y + row) * pitch + l.crop_x);
+                    y.extend_from_slice(std::slice::from_raw_parts(p, l.w));
+                }
+                let uv_base = scan0.add(buf_h * pitch);
+                let mut uv = pool.take(cw * ch * 2);
+                for row in 0..ch {
+                    let p = uv_base.add((l.crop_y / 2 + row) * pitch + l.crop_x);
+                    uv.extend_from_slice(std::slice::from_raw_parts(p, cw * 2));
+                }
+                Ok(Picture { width: l.w, height: l.h, y, uv, color: l.color, pool: pool.clone() })
+            })();
+
+            match &locked_2d {
+                Some(b) => b.Unlock2D()?,
+                None => buffer.Unlock()?,
+            }
+            result
+        }
+    }
+}
+
+fn run(source: &MediaSource, shared: &Shared, ctx: &egui::Context) -> windows::core::Result<()> {
+    let (mut src, mut info) = unsafe { Source::open(source)? };
+    let mut frame_dur = info.frame_dur();
+    let pool = shared.pool.clone();
+
+    // The first frame comes before the video counts as open: its time numbers the frames,
+    // and it is on screen right away.
+    let mut first = None;
+    for _ in 0..1000 {
+        match src.read(frame_dur)? {
+            Read::Frame(s) => {
+                first = Some(s);
+                break;
+            }
+            Read::Again => {}
+            Read::End => break,
+        }
+    }
+    let Some(first) = first else { return Err(MF_E_INVALIDSTREAMNUMBER.into()) };
+    if src.fps <= 0.0 {
+        frame_dur = first.dur;
+    }
+    info.first_pts = first.pts;
+    // End time of the last frame read: where the reader stands.
+    let mut read_end: Option<f64> = Some(first.pts + first.dur);
+    let mut last_read: Option<f64> = Some(first.pts);
+    {
+        let picture = src.convert(&first, &pool)?;
+        let mut st = shared.lock();
+        st.cache.first = Some(first.pts);
+        st.cache.insert(Frame { pts: first.pts, dur: first.dur, picture: Arc::new(picture) });
+        st.status = Status::Ready(info);
+    }
+    drop(first);
+    ctx.request_repaint();
+
+    // The next frame read is the first after seeking to `target`.
+    let mut fresh: Option<f64> = None;
+    let mut eof = false;
+    let mut errors = 0;
+
+    loop {
+        // What to decode next: the frame for `desired` if missing, else read-ahead.
+        let need = {
+            let mut st = shared.lock();
+            loop {
+                if st.quit {
+                    return Ok(());
+                }
+                let t = st.desired;
+                let c = &st.cache;
+                let need = if c.covering(t).is_some() {
+                    let end = c.run_end(t);
+                    (end.is_finite() && end - t < LOOKAHEAD && !c.ahead_full(t)).then_some(end)
+                } else {
+                    // Past the end of the stream the last frame stands in.
+                    Some(c.last.map_or(t, |l| t.min(l)))
+                };
+                match need {
+                    Some(n) if !(eof && read_end.is_some_and(|e| n >= e - EPS) && st.cache.last.is_some()) => break n,
+                    _ => st = shared.cond.wait_timeout(st, Duration::from_millis(100)).unwrap_or_else(|e| e.into_inner()).0,
+                }
+            }
+        };
+
+        // Keep reading when the target is just ahead, seek otherwise.
+        let ahead = read_end.filter(|_| !eof).is_some_and(|e| need >= e - frame_dur * 0.5 && need < e + DECODE_THROUGH);
+        if !ahead {
+            dlog!("dec seek {need:.4} (reader at {read_end:?}, eof {eof})");
+            if let Err(e) = src.seek(need) {
+                errors += 1;
+                if errors > 20 {
+                    return Err(e);
+                }
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+            shared.lock().seeks += 1;
+            read_end = None;
+            fresh = Some(need);
+            last_read = None;
+            eof = false;
+        }
+
+        let mut read = src.read(frame_dur);
+        for _ in 0..100 {
+            if !matches!(read, Ok(Read::Again)) {
+                break;
+            }
+            read = src.read(frame_dur);
+        }
+        let sample = match read {
+            Ok(Read::Frame(s)) => s,
+            Ok(Read::Again) => continue,
+            Ok(Read::End) => {
+                eof = true;
+                match last_read {
+                    // The frame read just before the end is the last one of the stream.
+                    Some(l) => shared.lock().cache.last = Some(l),
+                    // Seeked past every frame: read the tail from a bit earlier.
+                    None => {
+                        errors += 1;
+                        if errors > 20 {
+                            return Ok(());
+                        }
+                        read_end = None;
+                        let back = (need - DECODE_THROUGH).max(0.0);
+                        if src.seek(back).is_ok() {
+                            fresh = Some(back);
+                            eof = false;
+                        }
+                    }
+                }
+                continue;
+            }
+            Err(e) => {
+                errors += 1;
+                if errors > 20 {
+                    return Err(e);
+                }
+                eof = true;
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+        };
+        errors = 0;
+        if src.fps <= 0.0 {
+            frame_dur = sample.dur;
+        }
+        // Nothing precedes the first frame after a seek to an earlier time: that is the
+        // start of the stream.
+        if let Some(target) = fresh.take() {
+            if target < 0.5 && sample.pts > target + EPS {
+                shared.lock().cache.first = Some(sample.pts);
+            }
+        }
+        last_read = Some(sample.pts);
+        read_end = Some(sample.pts + sample.dur);
+
+        if shared.lock().cache.contains(sample.pts) {
+            continue;
+        }
+        let Ok(picture) = src.convert(&sample, &pool) else { continue };
+        let (pts, dur) = (sample.pts, sample.dur);
+        drop(sample);
+        let mut st = shared.lock();
+        st.cache.insert(Frame { pts, dur, picture: Arc::new(picture) });
+        let t = st.desired;
+        st.cache.evict(t);
+        let wanted = st.cache.covering(t).is_none_or(|f| key(f.pts) == key(pts));
+        drop(st);
+        dlog!("dec cached {pts:.4}");
+        if wanted {
+            ctx.request_repaint();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Run with: DUO_TEST_FILE=clip.mp4 cargo test --release decoder -- --nocapture
+    //! Clips from `examples/gen.rs` carry their frame index in the top-left blocks.
+    use super::*;
+
+    fn private_mb() -> usize {
+        use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+        use windows::Win32::System::Threading::GetCurrentProcess;
+        let mut c = PROCESS_MEMORY_COUNTERS::default();
+        unsafe {
+            let _ = GetProcessMemoryInfo(GetCurrentProcess(), &mut c, size_of::<PROCESS_MEMORY_COUNTERS>() as u32);
+        }
+        c.PagefileUsage >> 20
+    }
+
+    fn frame_index(p: &Picture) -> usize {
+        let mut v = 0;
+        for b in 0..12 {
+            v = (v << 1) | usize::from(p.y[16 * p.width + b * 32 + 16] > 128);
+        }
+        v
+    }
+
+    fn open(path: &str) -> Video {
+        let mut v = Video::open(MediaSource::File(PathBuf::from(path)), egui::Context::default());
+        while !v.poll_status() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(v.error.is_none(), "{:?}", v.error);
+        v
+    }
+
+    fn seeks(v: &Video) -> u64 {
+        v.shared.lock().seeks
+    }
+
+    /// Waits until the frame covering `desired` is on screen.
+    fn settle(v: &mut Video, desired: f64) -> (Frame, Duration) {
+        let t0 = Instant::now();
+        loop {
+            v.update(desired);
+            let first = v.shared.lock().cache.first;
+            if let Some(f) = &v.shown {
+                let before_first = first.is_some_and(|p| desired < p && key(p) == key(f.pts));
+                if before_first || (f.pts <= desired + EPS && desired < f.pts + f.dur) {
+                    return (f.clone(), t0.elapsed());
+                }
+            }
+            assert!(t0.elapsed() < Duration::from_secs(10), "timeout waiting for {desired}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Clips whose first frame starts after 0 (B-frame delay): holding the playhead at 0 must
+    /// not re-seek over and over. Run with DUO_TEST_OFFSET_FILE=clip.mp4 (x264 with B-frames).
+    #[test]
+    fn holding_before_first_frame_is_stable() {
+        let Ok(path) = std::env::var("DUO_TEST_OFFSET_FILE") else {
+            eprintln!("DUO_TEST_OFFSET_FILE not set, skipping");
+            return;
+        };
+        let mut v = open(&path);
+        let t0 = Instant::now();
+        let mut changes = 0;
+        while t0.elapsed() < Duration::from_millis(1000) {
+            if v.update(0.0).is_some() {
+                changes += 1;
+            }
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        println!("first frame {:?}, seeks {}, picture changes {changes}", v.shown_frame(), seeks(&v));
+        assert!(v.shown.is_some(), "no frame shown at 0");
+        assert!(seeks(&v) <= 1, "re-seeked {} times while holding position 0", seeks(&v));
+        assert_eq!(changes, 1, "the picture at 0 kept changing");
+    }
+
+    /// Drags the playhead from the end to the start in 1.5 s (60 updates/s), like a user
+    /// scrubbing backward, and reports how often the picture changed and how far it lagged.
+    /// Run with DUO_TEST_SCRUB_FILE=clip.mp4.
+    #[test]
+    fn scrub_backward_responsiveness() {
+        let Ok(path) = std::env::var("DUO_TEST_SCRUB_FILE") else {
+            eprintln!("DUO_TEST_SCRUB_FILE not set, skipping");
+            return;
+        };
+        let mut v = open(&path);
+        let dur = v.info.as_ref().unwrap().duration;
+        let fd = v.info.as_ref().unwrap().frame_dur();
+        let end = dur - fd;
+        settle(&mut v, end);
+        let steps = 90;
+        let mut shown = Vec::new();
+        let mut lag_sum = 0.0;
+        let mut lag_max: f64 = 0.0;
+        let mut cur: Option<f64> = None;
+        for i in 0..=steps {
+            let desired = end * (1.0 - i as f64 / steps as f64);
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_micros(16_667) {
+                if let Some(f) = v.update(desired) {
+                    cur = Some(f.pts);
+                    if shown.last() != Some(&f.pts) {
+                        shown.push(f.pts);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let lag = cur.map_or(dur, |p| (p - desired).abs());
+            lag_sum += lag;
+            lag_max = lag_max.max(lag);
+        }
+        let (_, settle_t) = settle(&mut v, 0.0);
+        println!(
+            "scrub back {dur:.2}s clip: {} distinct pictures over {} steps, lag avg {:.3}s max {:.3}s, settle at 0 in {settle_t:?}, seeks {}",
+            shown.len(),
+            steps + 1,
+            lag_sum / (steps + 1) as f64,
+            lag_max,
+            seeks(&v)
+        );
+        // Second pass over the same range: everything that fits the cache is instant.
+        let t0 = Instant::now();
+        let mut hits = 0;
+        for i in 0..=steps {
+            let desired = end * i as f64 / steps as f64;
+            if v.shared.lock().cache.covering(desired).is_some() {
+                hits += 1;
+            }
+        }
+        println!("  cached afterwards: {hits}/{} positions ({:?})", steps + 1, t0.elapsed());
+    }
+
+    #[test]
+    fn decoder_seek_accuracy_and_speed() {
+        let Ok(path) = std::env::var("DUO_TEST_FILE") else {
+            eprintln!("DUO_TEST_FILE not set, skipping");
+            return;
+        };
+        if let Some(n) = std::env::var("DUO_DEC_THREADS").ok().and_then(|v| v.parse().ok()) {
+            DECODER_THREADS.store(n, Ordering::Relaxed);
+        }
+        let t0 = Instant::now();
+        let mut v = open(&path);
+        let info = v.info.clone().unwrap();
+        println!("open: {:?} -> {info:?}", t0.elapsed());
+        let fps = info.fps;
+
+        // Sequential decode as fast as possible.
+        let t0 = Instant::now();
+        let mut n = 0;
+        let mut pos = 0.0;
+        let mut bad = 0;
+        let mut color = None;
+        while pos < info.duration - 0.001 {
+            let (f, _) = settle(&mut v, pos);
+            if frame_index(&f.picture) != (f.pts * fps).round() as usize {
+                bad += 1;
+            }
+            color = Some(f.picture.color);
+            n += 1;
+            pos = f.pts + f.dur;
+        }
+        let el = t0.elapsed().as_secs_f64();
+        println!(
+            "sequential: {n} frames in {el:.2}s = {:.0} fps, {bad} mismatched, {color:?}; threads {}, private {} MB",
+            n as f64 / el,
+            DECODER_THREADS.load(Ordering::Relaxed),
+            private_mb()
+        );
+        assert_eq!(bad, 0);
+
+        // Random seeks, forward and backward.
+        for &t in &[5.0, 1.0, 7.31, 0.0, info.duration - 0.01, 3.333, 3.4, 2.0, 9.95, 0.5] {
+            let t = f64::min(t, info.duration - 0.01);
+            let (f, took) = settle(&mut v, t);
+            let idx = frame_index(&f.picture);
+            let expect = (t * fps + 1e-6).floor() as usize;
+            println!("seek {t:7.3}: pts {:.4} frame {idx} (expect {expect}) in {took:?}", f.pts);
+            assert_eq!(idx, expect, "wrong frame after seek to {t}");
+        }
+
+        // Paused mid-file.
+        settle(&mut v, 1.0);
+        std::thread::sleep(Duration::from_millis(1500));
+        println!("paused at 1.0 s: private {} MB, seeks {}", private_mb(), seeks(&v));
+    }
+}

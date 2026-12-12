@@ -1,0 +1,234 @@
+//! Interface strings. English is the default; the language is picked in Settings.
+//!
+//! Templates use `{}` placeholders, filled in order by [`fill`].
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Lang {
+    #[default]
+    En,
+    Ru,
+}
+
+impl Lang {
+    pub const ALL: [Lang; 2] = [Lang::En, Lang::Ru];
+
+    /// The language's name in itself.
+    pub fn native_name(self) -> &'static str {
+        match self {
+            Lang::En => "English",
+            Lang::Ru => "Русский",
+        }
+    }
+
+    pub fn tr(self) -> &'static Tr {
+        match self {
+            Lang::En => &EN,
+            Lang::Ru => &RU,
+        }
+    }
+}
+
+/// Replaces the `{}` placeholders of `template` with `args`, in order.
+pub fn fill(template: &str, args: &[&dyn std::fmt::Display]) -> String {
+    let mut out = String::with_capacity(template.len() + 16);
+    let mut args = args.iter();
+    let mut rest = template;
+    while let Some(i) = rest.find("{}") {
+        out.push_str(&rest[..i]);
+        match args.next() {
+            Some(a) => out.push_str(&a.to_string()),
+            None => out.push_str("{}"),
+        }
+        rest = &rest[i + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
+macro_rules! strings {
+    ($($key:ident: $en:expr, $ru:expr;)*) => {
+        pub struct Tr {
+            $(pub $key: &'static str,)*
+        }
+        pub static EN: Tr = Tr { $($key: $en,)* };
+        pub static RU: Tr = Tr { $($key: $ru,)* };
+    };
+}
+
+strings! {
+    // Title bar
+    side_by_side: "Side by side", "Рядом";
+    side_by_side_tip: "Left and right (1)", "Слева и справа (1)";
+    overlay: "Overlay", "Наложение";
+    overlay_tip: "B on top of A (2)", "B поверх A (2)";
+    opacity: "Opacity", "Прозрачность";
+    opacity_tip: "Opacity of video B (↑ / ↓)", "Непрозрачность видео B (↑ / ↓)";
+    swap_tip: "Swap videos A and B (S)", "Поменять видео A и B местами (S)";
+    draw: "Draw", "Рисовать";
+    draw_tip: "Overlay layers: draw on the videos (D)", "Слои поверх видео: рисование (D)";
+    export: "Export", "Экспорт";
+    export_tip: "Export the result as an MP4 video (Ctrl+E)", "Сохранить результат в видео MP4 (Ctrl+E)";
+    settings: "Settings", "Настройки";
+    language: "Language", "Язык";
+    help: "Keyboard shortcuts", "Горячие клавиши";
+    shortcuts: "Space\tplay / pause\n← / →\tprevious / next frame\nShift + ← / →\t±1 second\nHome / End\tstart / end\n1 / 2\tside by side / overlay\n↑ / ↓\topacity of B\nS\tswap A and B\nL\tloop\nD\tdrawing on / off\nCtrl + Z / Y\tundo / redo drawing\nCtrl + N / O / S\tnew / open / save project\nCtrl + E\texport video",
+        "Пробел\tпуск / пауза\n← / →\tкадр назад / вперёд\nShift + ← / →\t±1 секунда\nHome / End\tв начало / в конец\n1 / 2\tрядом / наложение\n↑ / ↓\tпрозрачность B\nS\tпоменять A и B\nL\tповтор\nD\tрисование вкл. / выкл.\nCtrl + Z / Y\tотменить / повторить рисование\nCtrl + N / O / S\tновый / открыть / сохранить проект\nCtrl + E\tэкспорт видео";
+    drop_help: "Drop video files into the window: one goes to a free slot, two fill A and B. Drop a .duo file to open a project.",
+        "Видео можно перетащить в окно: один файл — в свободный слот, два — сразу в A и B. Файл .duo откроет проект.";
+    minimize: "Minimize", "Свернуть";
+    maximize: "Maximize", "Развернуть";
+    restore: "Restore", "Восстановить";
+    close: "Close", "Закрыть";
+
+    // Project
+    untitled: "Untitled", "Без названия";
+    not_saved_yet: "The project has not been saved yet", "Проект ещё не сохранён";
+    new_project: "New project", "Новый проект";
+    open_project: "Open project…", "Открыть проект…";
+    recent: "Recent projects", "Недавние проекты";
+    save: "Save", "Сохранить";
+    save_as: "Save as…", "Сохранить как…";
+    project_filter: "DuoPlayer project", "Проект DuoPlayer";
+    save_title: "Save project", "Сохранение проекта";
+    link_title: "Link to video files", "Ссылки на видеофайлы";
+    link_desc: "A small project file. The videos stay where they are — moving or deleting them breaks the project.",
+        "Маленький файл проекта. Видео остаются на своих местах — если их переместить или удалить, проект их не найдёт.";
+    embed_title: "Embed videos in the project", "Видео внутри проекта";
+    embed_desc: "One self-contained file you can move or send to someone. Size: about {}.",
+        "Один самодостаточный файл — его можно переносить и пересылать. Размер: около {}.";
+    extract_note: "Video {} is stored inside the current project; it will be saved as a separate file next to the project.",
+        "Видео {} сейчас хранится внутри проекта; оно будет сохранено отдельным файлом рядом с проектом.";
+    missing_note: "Video {} was not found, so it cannot be embedded.", "Видео {} не найдено, его нельзя встроить.";
+    choose_location: "Save…", "Сохранить…";
+    cancel: "Cancel", "Отмена";
+    ok: "OK", "OK";
+    saving: "Saving the project…", "Сохраняю проект…";
+    progress_of: "{} of {}", "{} из {}";
+    save_failed: "Could not save the project", "Не удалось сохранить проект";
+    open_failed: "Could not open the project", "Не удалось открыть проект";
+    not_a_project: "This file is not a DuoPlayer project, or it is damaged.", "Это не проект DuoPlayer, или файл повреждён.";
+    newer_project: "This project was made by a newer version of DuoPlayer.", "Проект создан более новой версией DuoPlayer.";
+    unsaved_title: "Save changes to “{}”?", "Сохранить изменения в «{}»?";
+    unsaved_untitled: "Save this project?", "Сохранить проект?";
+    unsaved_desc: "If you don't save, your changes will be lost.", "Если не сохранить, изменения пропадут.";
+    dont_save: "Don't save", "Не сохранять";
+    bytes_kb: "KB", "КБ";
+    bytes_mb: "MB", "МБ";
+    bytes_gb: "GB", "ГБ";
+
+    // Transport
+    to_start: "To start (Home)", "В начало (Home)";
+    step_back: "Previous frame (←)", "Кадр назад (←)";
+    step_fwd: "Next frame (→)", "Кадр вперёд (→)";
+    play: "Play (Space)", "Воспроизвести (Пробел)";
+    pause: "Pause (Space)", "Пауза (Пробел)";
+    loop_on: "Loop is on (L)", "Повтор включён (L)";
+    loop_off: "Loop is off (L)", "Повтор выключен (L)";
+
+    // Slot cards
+    video_n: "Video {}", "Видео {}";
+    remove_video: "Remove video", "Убрать видео";
+    open: "Open", "Открыть";
+    replace: "Replace", "Заменить";
+    position_tip: "Frame and position in the file", "Кадр и позиция в файле";
+    fps: "fps", "к/с";
+    frame_short: "fr. {}", "к. {}";
+    embedded_tip: "Stored inside the project file", "Хранится внутри файла проекта";
+    opening: "Opening…", "Открываю…";
+    empty_hint: "Drop a file into the window or click “Open”", "Перетащите файл в окно или нажмите «Открыть»";
+    start: "Start", "Начало";
+    from_here: "From here", "Отсюда";
+    from_here_tip: "Start = current frame", "Начало = текущий кадр";
+    end: "End", "Конец";
+    to_here: "To here", "Досюда";
+    to_here_tip: "End = current frame (inclusive)", "Конец = текущий кадр (включительно)";
+    reset_trim: "Reset trim", "Сбросить обрезку";
+    speed: "Speed", "Скорость";
+    custom_speed_tip: "Custom speed: drag, or click and type", "Своя скорость: тяните или кликните и введите число";
+    time_tip: "Drag, or click and type a time (min:sec.ms)", "Тяните мышью или кликните и введите время (мин:сек.мс)";
+    video_dialog: "Video {}", "Видео {}";
+    video_filter: "Video", "Видео";
+    all_files: "All files", "Все файлы";
+
+    // Viewport
+    placeholder_hint: "Drop a file here or click to choose", "Перетащите файл сюда или нажмите, чтобы выбрать";
+    loading: "Loading…", "Загрузка…";
+    cant_open: "Could not open", "Не удалось открыть";
+    not_loaded: "Video {} is not loaded — click to open", "Видео {} не загружено — нажмите, чтобы открыть";
+    err_not_found: "File not found", "Файл не найден";
+    err_unsupported: "Unsupported file format", "Формат файла не поддерживается";
+    err_decoder: "No decoder for this video. For HEVC / AV1 / VP9, install the extensions from the Microsoft Store",
+        "Нет декодера для этого видео. Для HEVC / AV1 / VP9 установите расширения из Microsoft Store";
+    err_no_video: "The file has no video track", "В файле нет видеодорожки";
+    err_other: "Could not open the video: {}", "Не удалось открыть видео: {}";
+
+    // Drag and drop
+    release: "Release to open", "Отпустите, чтобы открыть";
+    drop_two: "The first file goes to A, the second to B", "Первый файл — в A, второй — в B";
+    drop_into: "The file will open in slot {}", "Файл откроется в слоте {}";
+    drop_ask: "Both slots are taken — you will choose which one to replace", "Оба слота заняты — спрошу, какой заменить";
+    drop_project: "The project will open", "Откроется проект";
+    where_open: "Where to open the file?", "Куда открыть файл?";
+    into_slot: "Slot {}", "В слот {}";
+
+    // Layers
+    layers: "Layers", "Слои";
+    tool_pen: "Pen (P)", "Перо (P)";
+    tool_line: "Line", "Линия";
+    tool_arrow: "Arrow (A)", "Стрелка (A)";
+    tool_rect: "Rectangle", "Прямоугольник";
+    tool_ellipse: "Ellipse", "Эллипс";
+    tool_eraser: "Eraser (E)", "Ластик (E)";
+    color: "Color", "Цвет";
+    thickness: "Size", "Толщина";
+    add_layer: "Add a layer on video {} from the current frame", "Добавить слой на видео {} с текущего кадра";
+    layer_n: "Layer {}", "Слой {}";
+    from_frame: "Frames", "Кадры";
+    to_frame: "–", "–";
+    current_frame_tip: "Set to the current frame", "Поставить текущий кадр";
+    whole_video: "Whole video", "Всё видео";
+    whole_video_tip: "Show the layer on every frame", "Показывать слой на всех кадрах";
+    hide_layer: "Hide layer", "Скрыть слой";
+    show_layer: "Show layer", "Показать слой";
+    delete_layer: "Delete layer", "Удалить слой";
+    clear_layer: "Erase the drawing", "Стереть рисунок";
+    undo: "Undo (Ctrl+Z)", "Отменить (Ctrl+Z)";
+    redo: "Redo (Ctrl+Y)", "Повторить (Ctrl+Y)";
+    no_layers: "No layers yet. Pick a tool and draw on a video: a layer that starts at the current frame is created for you.",
+        "Слоёв пока нет. Выберите инструмент и рисуйте прямо на видео — слой с текущего кадра создастся сам.";
+    not_on_frame: "not on this frame", "не на этом кадре";
+    frames_count: "{} frames", "кадров: {}";
+    load_video_first: "Open a video to draw on it.", "Откройте видео, чтобы рисовать на нём.";
+
+    // Export
+    export_title: "Export video", "Экспорт видео";
+    export_layout: "Layout", "Компоновка";
+    export_size: "Size", "Размер";
+    export_original: "Original", "Исходный";
+    export_fps: "Frame rate", "Частота кадров";
+    export_layers: "Draw the overlay layers", "Рисовать слои";
+    export_summary: "{} × {} · {} fps · {} · H.264 MP4", "{} × {} · {} к/с · {} · H.264 MP4";
+    export_button: "Export…", "Экспортировать…";
+    exporting: "Exporting the video…", "Экспортирую видео…";
+    frame_of: "Frame {} of {}", "Кадр {} из {}";
+    export_done: "The video is ready", "Видео готово";
+    show_in_folder: "Show in folder", "Показать в папке";
+    export_failed: "Could not export the video", "Не удалось экспортировать видео";
+    mp4_filter: "MP4 video", "Видео MP4";
+    export_nothing: "Open at least one video to export.", "Откройте хотя бы одно видео для экспорта.";
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fill_in_order() {
+        assert_eq!(fill("{} of {}", &[&1, &"2"]), "1 of 2");
+        assert_eq!(fill("no args", &[]), "no args");
+        assert_eq!(fill("{} {}", &[&"a"]), "a {}");
+    }
+}
