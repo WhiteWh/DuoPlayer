@@ -226,10 +226,10 @@ impl App {
                 Status::Available(r) => {
                     ui.label(RichText::new(fill(tr.update_available, &[&r.version()])).font(semibold(14.0)).color(TEXT));
                     ui.add_space(4.0);
-                    let notes = r.body.as_deref().unwrap_or("").trim();
+                    let notes = plain(r.body.as_deref().unwrap_or(""));
                     if !notes.is_empty() {
                         egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
-                            dim(ui, notes);
+                            dim(ui, &notes);
                         });
                         ui.add_space(6.0);
                     }
@@ -282,6 +282,24 @@ Go through my comments, fix the animation, render it again to the same file, run
 and reply with `duo comment` where something needs my attention.\n"
         )
     }
+}
+
+/// Release notes without Markdown marks: headings, emphasis, code, bullets.
+fn plain(md: &str) -> String {
+    md.lines()
+        .map(|l| {
+            let l = l.trim_end();
+            let l = l.trim_start_matches('#').trim_start();
+            let l = match l.strip_prefix("- ").or_else(|| l.strip_prefix("* ")) {
+                Some(rest) => format!("•  {rest}"),
+                None => l.to_owned(),
+            };
+            l.replace("**", "").replace('`', "")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_owned()
 }
 
 fn percent(got: u64, total: u64) -> String {
