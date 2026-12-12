@@ -215,6 +215,8 @@ impl App {
             #[cfg(debug_assertions)]
             script: crate::script::Script::from_env(),
         };
+        app.layers.list_open = !app.settings.layers_collapsed;
+        app.layers.list_height = app.settings.layer_list_height;
         app.project.saved = Some(app.snapshot());
         let ctx = cc.egui_ctx.clone();
         if let Some(p) = files.iter().find(|p| is_project(p)) {
@@ -676,16 +678,12 @@ impl eframe::App for App {
             .resizable(false)
             .show_separator_line(false)
             .frame(Frame::new().fill(PANEL).inner_margin(Margin { left: 12, right: 16, top: 10, bottom: 8 }))
-            .show(ui, |ui| self.transport(ui));
-        if self.layers.open {
-            egui::Panel::right("layers")
-                .resizable(false)
-                .exact_size(296.0)
-                .show_separator_line(false)
-                .frame(Frame::new().fill(PANEL).inner_margin(Margin { left: 4, right: 14, top: 6, bottom: 6 }))
-                .show(ui, |ui| self.layers_panel(ui));
-        }
+            .show(ui, |ui| {
+                let track = self.transport(ui);
+                self.layer_list(ui, track);
+            });
         egui::CentralPanel::no_frame().show(ui, |ui| self.viewport(ui));
+        self.draw_palette(&ctx);
 
         self.drop_hint(&ctx);
         self.drop_chooser(&ctx);
@@ -822,8 +820,10 @@ impl App {
         });
     }
 
-    fn transport(&mut self, ui: &mut Ui) {
+    /// Play controls and the shared timeline. Returns the timeline's track.
+    fn transport(&mut self, ui: &mut Ui) -> Rect {
         let tr = self.tr();
+        let mut track = ui.max_rect();
         let enabled = self.any_ready();
         let total = self.total();
         ui.horizontal(|ui| {
@@ -867,6 +867,7 @@ impl App {
                 .map(|(i, s)| (s.length(), SLOT_COLORS[i]))
                 .collect();
             let out = widgets::timeline(ui, width, self.t, total, &spans);
+            track = out.track;
             if out.drag_started {
                 self.scrub_resume = Some(self.playing);
                 self.playing = false;
@@ -883,6 +884,7 @@ impl App {
                 self.looping = !self.looping;
             }
         });
+        track
     }
 
     fn slot_cards(&mut self, ui: &mut Ui) {
@@ -993,17 +995,6 @@ impl App {
     fn slot_controls(&mut self, ui: &mut Ui, idx: usize) {
         let tr = self.tr();
         let color = SLOT_COLORS[idx];
-        // Frame ranges of the layers on this video, shown under the trim bar.
-        let ranges: Vec<(f64, f64, bool)> = match self.slots[idx].info() {
-            Some(info) => self
-                .layers
-                .list
-                .iter()
-                .filter(|l| l.slot == idx && l.visible)
-                .map(|l| (info.frame_time(l.from), info.frame_time(l.to + 1), Some(l.id) == self.layers.active))
-                .collect(),
-            None => Vec::new(),
-        };
         let slot = &mut self.slots[idx];
         let duration = slot.duration();
         let fd = slot.frame_dur();
@@ -1015,7 +1006,7 @@ impl App {
         // Trim bar. The playhead, unless the picture is still catching up with it (then the
         // picture's time). Before the first frame (B-frame delay) the playhead stays put.
         let pos = slot.ready().then(|| shown.map_or(slot.pos, |(p, d)| if slot.pos < p + d { slot.pos } else { p }));
-        let out = widgets::trim_bar(ui, Id::unique(("trim", idx)), duration, &mut slot.start, &mut slot.end, fd, pos, color, &ranges);
+        let out = widgets::trim_bar(ui, Id::unique(("trim", idx)), duration, &mut slot.start, &mut slot.end, fd, pos, color);
         start_edit |= out.start_changed;
         end_edit |= out.end_changed;
         if let Some(v) = out.seek {
@@ -1109,6 +1100,7 @@ impl App {
     fn viewport(&mut self, ui: &mut Ui) {
         let tr = self.tr();
         let rect = ui.available_rect_before_wrap();
+        self.layers.viewport = rect;
         ui.painter().rect_filled(rect, 0.0, BG);
         let area = rect.shrink2(vec2(14.0, 10.0));
         let both_empty = self.slots.iter().all(|s| s.video.is_none());

@@ -183,25 +183,32 @@ strings! {
     tool_ellipse: "Ellipse", "Эллипс";
     tool_eraser: "Eraser (E)", "Ластик (E)";
     color: "Color", "Цвет";
+    custom_color: "Any color", "Любой цвет";
     thickness: "Size", "Толщина";
-    add_layer: "Add a layer on video {} from the current frame", "Добавить слой на видео {} с текущего кадра";
+    palette_grip: "Drag to move the tools", "Перетащите, чтобы передвинуть панель";
+    finish_drawing: "Finish drawing (D)", "Закончить рисование (D)";
+    add_layer: "Add a layer from the current frame", "Добавить слой с текущего кадра";
+    layer_on: "Layer on video {}", "Слой на видео {}";
     layer_n: "Layer {}", "Слой {}";
-    from_frame: "Frames", "Кадры";
-    to_frame: "–", "–";
-    current_frame_tip: "Set to the current frame", "Поставить текущий кадр";
+    show_list: "Show the layers", "Показать слои";
+    hide_list: "Hide the layers", "Скрыть слои";
+    resize_list: "Drag to show more or fewer layers; double-click for three", "Тяните, чтобы показать больше или меньше слоёв; двойной щелчок — три";
+    handle_from: "First frame {} ({})\nDrag, or double-click to type a frame", "Первый кадр {} ({})\nТяните или дважды щёлкните, чтобы ввести кадр";
+    handle_to: "Last frame {} ({})\nDrag, or double-click to type a frame", "Последний кадр {} ({})\nТяните или дважды щёлкните, чтобы ввести кадр";
+    bar_tip: "Frames {}–{}: drag to move the layer, right-click for more", "Кадры {}–{}: тяните, чтобы сдвинуть слой; правый щелчок — ещё";
+    outside_trim: "The layer is outside the trimmed part of the video", "Слой вне обрезанной части видео";
+    start_here: "Start at the current frame", "Начинать с текущего кадра";
+    end_here: "End at the current frame", "Заканчивать на текущем кадре";
     whole_video: "Whole video", "Всё видео";
-    whole_video_tip: "Show the layer on every frame", "Показывать слой на всех кадрах";
     hide_layer: "Hide layer", "Скрыть слой";
     show_layer: "Show layer", "Показать слой";
     delete_layer: "Delete layer", "Удалить слой";
     clear_layer: "Erase the drawing", "Стереть рисунок";
     undo: "Undo (Ctrl+Z)", "Отменить (Ctrl+Z)";
     redo: "Redo (Ctrl+Y)", "Повторить (Ctrl+Y)";
-    no_layers: "No layers yet. Pick a tool and draw on a video: a layer that starts at the current frame is created for you.",
-        "Слоёв пока нет. Выберите инструмент и рисуйте прямо на видео — слой с текущего кадра создастся сам.";
-    not_on_frame: "not on this frame", "не на этом кадре";
-    frames_count: "{} frames", "кадров: {}";
-    load_video_first: "Open a video to draw on it.", "Откройте видео, чтобы рисовать на нём.";
+    no_layers: "Pick a tool and draw on a video: a layer starting at the current frame is created for you.",
+        "Выберите инструмент и рисуйте прямо на видео — слой с текущего кадра создастся сам.";
+    video_missing: "video {} is not loaded", "видео {} не загружено";
 
     // Export
     export_title: "Export video", "Экспорт видео";

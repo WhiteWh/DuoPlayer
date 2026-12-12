@@ -16,6 +16,10 @@ pub struct Settings {
     pub recent: Vec<PathBuf>,
     /// The last way projects were saved: embedded videos or links.
     pub embed: bool,
+    /// The list of layers under the timeline is collapsed.
+    pub layers_collapsed: bool,
+    /// Height of the list of layers (0: three rows).
+    pub layer_list_height: f32,
 }
 
 fn file() -> Option<PathBuf> {

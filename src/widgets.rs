@@ -42,7 +42,6 @@ pub enum Icon {
     Embed,
     Draw,
     Help,
-    Target,
 }
 
 fn tri(p: &Painter, pts: [Pos2; 3], color: Color32) {
@@ -252,10 +251,6 @@ pub fn paint_icon(p: &Painter, c: Pos2, s: f32, icon: Icon, color: Color32) {
             q.push(at(0.0, 0.2));
             p.add(Shape::line(q, thin));
             p.circle_filled(at(0.0, 0.5), s * 0.1, color);
-        }
-        Icon::Target => {
-            p.circle_stroke(c, s * 0.55, thin);
-            p.circle_filled(c, s * 0.18, color);
         }
     }
 }
@@ -518,6 +513,8 @@ pub fn slider(ui: &mut Ui, value: &mut f32, width: f32, color: Color32) -> Respo
 }
 
 pub struct TimelineOut {
+    /// The track: x of time 0 and of the end.
+    pub track: Rect,
     pub new_t: Option<f64>,
     pub drag_started: bool,
     pub drag_stopped: bool,
@@ -535,7 +532,7 @@ pub fn timeline(ui: &mut Ui, width: f32, t: f64, total: f64, spans: &[(f64, Colo
     let to_x = |v: f64| track.left() + track.width() * if total > 0.0 { (v / total).clamp(0.0, 1.0) as f32 } else { 0.0 };
     let to_t = |x: f32| ((x - track.left()) / track.width()).clamp(0.0, 1.0) as f64 * total;
 
-    let mut out = TimelineOut { new_t: None, drag_started: false, drag_stopped: false };
+    let mut out = TimelineOut { track, new_t: None, drag_started: false, drag_stopped: false };
     if resp.clicked() || resp.drag_started() || resp.drag_stopped() || resp.is_pointer_button_down_on() {
         dlog!(
             "timeline: rect {rect:?} clicked {} started {} dragged {} stopped {} ipp {:?} hover {:?}",
@@ -624,7 +621,6 @@ pub fn trim_bar(
     min_len: f64,
     pos: Option<f64>,
     color: Color32,
-    ranges: &[(f64, f64, bool)],
 ) -> TrimOut {
     let width = ui.available_width();
     let enabled = ui.is_enabled() && duration > 0.0;
@@ -698,13 +694,6 @@ pub fn trim_bar(
             let w = if hot { 5.0 } else { 4.0 };
             let handle = Rect::from_center_size(pos2(x, track.center().y), vec2(w, 18.0));
             p.rect_filled(handle, 2.0, if faint { color.gamma_multiply(0.5) } else { color });
-        }
-        // Frame ranges of the overlay layers, as thin bars under the track.
-        for &(a, b, active) in ranges {
-            let (xa, xb) = (to_x(a), to_x(b).max(to_x(a) + 2.0));
-            let y = track.bottom() + 3.0;
-            let bar = Rect::from_min_max(pos2(xa, y), pos2(xb, y + 2.5));
-            p.rect_filled(bar, 1.0, if active { ACCENT_TEXT } else { ACCENT.gamma_multiply(0.6) });
         }
         if let Some(pos) = pos {
             let x = to_x(pos);

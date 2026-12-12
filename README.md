@@ -9,7 +9,12 @@ DuoPlayer ships as a single portable `.exe`: there is nothing to install. Decodi
 - **Two layouts**: side by side, or B overlaid on A with adjustable opacity.
 - **Per-video trim and speed**: set a start and end for each video and a speed from 0.05× to 8×. The videos share one timeline, with optional looping.
 - **Frame-accurate**: step frame by frame. Scrubbing is instant in both directions because recently decoded frames are kept in memory.
-- **Overlay layers**: draw on a video with a pen, line, arrow, rectangle, ellipse or eraser. Each layer is shown on a range of frames of its video that you choose, and drawing supports undo and redo.
+- **Overlay layers**: draw on a video with a pen, line, arrow, rectangle, ellipse or eraser, from a floating tool palette you can drag anywhere over the videos. Drawing supports undo and redo.
+  - Each layer is shown on a range of frames of its video.
+  - The layers are listed under the timeline, on the same time scale:
+    - drag a range end to change it, or double-click it to type a frame;
+    - drag the bar to move the whole layer.
+  - The list can be collapsed. It shows three layers before it scrolls; drag its top edge to show more.
 - **Projects (`.duo`)**: a project keeps both videos, their trim and speed, the view and the layers. You can save it in two ways:
   - with links to the video files, which gives a tiny file;
   - with the videos embedded, which gives one portable file. The videos play straight from it.
