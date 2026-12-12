@@ -58,8 +58,12 @@ impl App {
         }
     }
 
-    fn export_inputs(&self) -> [Option<Input>; 2] {
+    /// The videos exported in `mode`: one in the single mode.
+    fn export_inputs(&self, mode: ViewMode) -> [Option<Input>; 2] {
         std::array::from_fn(|i| {
+            if mode == ViewMode::Single && i != self.single {
+                return None;
+            }
             let s = &self.slots[i];
             let (Some(info), Some(source)) = (s.info(), &s.source) else { return None };
             Some(Input {
@@ -74,12 +78,17 @@ impl App {
     }
 
     /// The highest frame rate of the videos, as played (speed included).
-    fn source_fps(&self) -> f64 {
-        self.slots.iter().filter_map(|s| s.info().map(|i| i.fps)).filter(|f| *f > 0.0).fold(0.0, f64::max).clamp(0.0, 120.0)
+    fn source_fps(&self, mode: ViewMode) -> f64 {
+        (0..2)
+            .filter(|&i| mode != ViewMode::Single || i == self.single)
+            .filter_map(|i| self.slots[i].info().map(|i| i.fps))
+            .filter(|f| *f > 0.0)
+            .fold(0.0, f64::max)
+            .clamp(0.0, 120.0)
     }
 
     fn export_settings(&self, d: &Dialog, path: PathBuf) -> export::Settings {
-        let src = self.source_fps();
+        let src = self.source_fps(d.mode);
         let fps = match d.rate {
             Some(r) => (r, 1),
             None if src > 0.0 => export::fps_fraction(src),
@@ -114,8 +123,8 @@ impl App {
         let tr = self.tr();
         let Some(mut d) = self.export.dialog.take() else { return };
         let both = self.slots.iter().filter(|s| s.ready()).count() == 2;
-        let inputs = self.export_inputs();
-        let src_fps = self.source_fps();
+        let inputs = self.export_inputs(d.mode);
+        let src_fps = self.source_fps(d.mode);
         let mut result: Option<bool> = None;
         let modal = egui::Modal::new(Id::unique("export")).frame(modal_frame()).show(ctx, |ui| {
             ui.set_width(480.0);
@@ -132,10 +141,12 @@ impl App {
             };
             if both {
                 row(ui, tr.export_layout, &mut |ui| {
-                    let mut m = if d.mode == ViewMode::SideBySide { 0 } else { 1 };
-                    let opts = [(Icon::SideBySide, tr.side_by_side, ""), (Icon::Overlay, tr.overlay, "")];
+                    const MODES: [ViewMode; 3] = [ViewMode::SideBySide, ViewMode::Overlay, ViewMode::Single];
+                    let mut m = MODES.iter().position(|&x| x == d.mode).unwrap_or(0);
+                    let only = fill(tr.only_video, &[&SLOT_NAMES[self.single]]);
+                    let opts = [(Icon::SideBySide, tr.side_by_side, ""), (Icon::Overlay, tr.overlay, ""), (Icon::Single, only.as_str(), "")];
                     if widgets::segmented(ui, &opts, &mut m) {
-                        d.mode = if m == 0 { ViewMode::SideBySide } else { ViewMode::Overlay };
+                        d.mode = MODES[m];
                     }
                 });
             }
@@ -189,7 +200,9 @@ impl App {
                     None => self
                         .slots
                         .iter()
-                        .find(|s| s.source.is_some())
+                        .enumerate()
+                        .find(|(i, s)| s.source.is_some() && (d.mode != ViewMode::Single || *i == self.single))
+                        .map(|(_, s)| s)
                         .and_then(|s| std::path::Path::new(&s.name).file_stem().map(|n| n.to_string_lossy().into_owned()))
                         .unwrap_or_else(|| "DuoPlayer".into()),
                 };
@@ -214,7 +227,7 @@ impl App {
                             path.set_extension("mp4");
                         }
                         let settings = self.export_settings(&d, path);
-                        self.export.job = Some(ExportJob::start(inputs, settings));
+                        self.export.job = Some(ExportJob::start(self.export_inputs(d.mode), settings));
                     }
                     None => self.export.dialog = Some(d),
                 }

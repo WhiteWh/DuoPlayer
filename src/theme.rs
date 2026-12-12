@@ -40,7 +40,9 @@ fn system_font(names: &[&str]) -> Option<Vec<u8>> {
     names.iter().find_map(|n| std::fs::read(dir.join(n)).ok())
 }
 
-pub fn install(ctx: &egui::Context) {
+/// The app's fonts: Segoe UI when the system has it. Also used to draw text comments into
+/// exported videos, so they look as on screen.
+pub fn font_definitions() -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
     let mut proportional = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
     if let Some(data) = system_font(&["segoeui.ttf"]) {
@@ -54,7 +56,11 @@ pub fn install(ctx: &egui::Context) {
     }
     fonts.families.insert(FontFamily::Proportional, proportional);
     fonts.families.insert(FontFamily::Name("semibold".into()), semibold_fam);
-    ctx.set_fonts(fonts);
+    fonts
+}
+
+pub fn install(ctx: &egui::Context) {
+    ctx.set_fonts(font_definitions());
 
     ctx.set_theme(egui::Theme::Dark);
     ctx.all_styles_mut(|style| {

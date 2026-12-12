@@ -64,6 +64,9 @@ strings! {
     side_by_side_tip: "Left and right (1)", "Слева и справа (1)";
     overlay: "Overlay", "Наложение";
     overlay_tip: "B on top of A (2)", "B поверх A (2)";
+    single: "Single", "Одно";
+    single_tip: "One video, full size, to go through it alone (3)", "Одно видео во весь размер — разбирать его отдельно (3)";
+    show_video: "Show video {}", "Показать видео {}";
     opacity: "Opacity", "Прозрачность";
     opacity_tip: "Opacity of video B (↑ / ↓)", "Непрозрачность видео B (↑ / ↓)";
     swap_tip: "Swap videos A and B (S)", "Поменять видео A и B местами (S)";
@@ -74,8 +77,8 @@ strings! {
     settings: "Settings", "Настройки";
     language: "Language", "Язык";
     help: "Keyboard shortcuts", "Горячие клавиши";
-    shortcuts: "Space\tplay / pause\n← / →\tprevious / next frame\nShift + ← / →\t±1 second\nHome / End\tstart / end\n1 / 2\tside by side / overlay\n↑ / ↓\topacity of B\nS\tswap A and B\nL\tloop\nD\tdrawing on / off\nCtrl + Z / Y\tundo / redo drawing\nCtrl + N / O / S\tnew / open / save project\nCtrl + E\texport video",
-        "Пробел\tпуск / пауза\n← / →\tкадр назад / вперёд\nShift + ← / →\t±1 секунда\nHome / End\tв начало / в конец\n1 / 2\tрядом / наложение\n↑ / ↓\tпрозрачность B\nS\tпоменять A и B\nL\tповтор\nD\tрисование вкл. / выкл.\nCtrl + Z / Y\tотменить / повторить рисование\nCtrl + N / O / S\tновый / открыть / сохранить проект\nCtrl + E\tэкспорт видео";
+    shortcuts: "Space\tplay / pause\n← / →\tprevious / next frame\nShift + ← / →\t±1 second\nHome / End\tstart / end\n1 / 2 / 3\tside by side / overlay / single\n↑ / ↓\topacity of B\nS\tswap A and B\nL\tloop\nD\tdrawing on / off\nP / A / T / E\tpen / arrow / text / eraser\nCtrl + Z / Y\tundo / redo drawing\nCtrl + N / O / S\tnew / open / save project\nCtrl + E\texport video",
+        "Пробел\tпуск / пауза\n← / →\tкадр назад / вперёд\nShift + ← / →\t±1 секунда\nHome / End\tв начало / в конец\n1 / 2 / 3\tрядом / наложение / одно\n↑ / ↓\tпрозрачность B\nS\tпоменять A и B\nL\tповтор\nD\tрисование вкл. / выкл.\nP / A / T / E\tперо / стрелка / текст / ластик\nCtrl + Z / Y\tотменить / повторить рисование\nCtrl + N / O / S\tновый / открыть / сохранить проект\nCtrl + E\tэкспорт видео";
     drop_help: "Drop video files into the window: one goes to a free slot, two fill A and B. Drop a .duo file to open a project.",
         "Видео можно перетащить в окно: один файл — в свободный слот, два — сразу в A и B. Файл .duo откроет проект.";
     minimize: "Minimize", "Свернуть";
@@ -148,6 +151,8 @@ strings! {
     reset_trim: "Reset trim", "Сбросить обрезку";
     speed: "Speed", "Скорость";
     custom_speed_tip: "Custom speed: drag, or click and type", "Своя скорость: тяните или кликните и введите число";
+    custom_speed: "Custom", "Своя";
+    speed_menu_tip: "Speed: click for presets, drag to adjust", "Скорость: щелчок — варианты, тяните — точнее";
     time_tip: "Drag, or click and type a time (min:sec.ms)", "Тяните мышью или кликните и введите время (мин:сек.мс)";
     video_dialog: "Video {}", "Видео {}";
     video_filter: "Video", "Видео";
@@ -182,6 +187,8 @@ strings! {
     tool_rect: "Rectangle", "Прямоугольник";
     tool_ellipse: "Ellipse", "Эллипс";
     tool_eraser: "Eraser (E)", "Ластик (E)";
+    tool_text: "Text comment (T): click to type, drag to move; Enter finishes, Shift+Enter for a new line",
+        "Текстовый комментарий (T): щёлкните и пишите, тяните — двигать; Enter — готово, Shift+Enter — новая строка";
     color: "Color", "Цвет";
     custom_color: "Any color", "Любой цвет";
     thickness: "Size", "Толщина";
@@ -213,6 +220,7 @@ strings! {
     // Export
     export_title: "Export video", "Экспорт видео";
     export_layout: "Layout", "Компоновка";
+    only_video: "Only {}", "Только {}";
     export_size: "Size", "Размер";
     export_original: "Original", "Исходный";
     export_fps: "Frame rate", "Частота кадров";

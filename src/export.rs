@@ -15,7 +15,7 @@ use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninit
 use windows::core::HSTRING;
 
 use crate::decoder::{BufferPool, ColorSpace, Matrix, MediaSource, Picture, Read, Sample, Source, VideoInfo};
-use crate::layers::{Layer, Mark};
+use crate::layers::{Layer, Mark, Tool};
 use crate::project::ViewMode;
 
 const EPS: f64 = 1e-4;
@@ -245,6 +245,7 @@ fn run(inputs: &[Option<Input>; 2], s: &Settings, progress: &Progress) -> Result
     let mut nv12 = vec![0u8; w * h * 3 / 2];
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 16);
     let overlay = s.mode == ViewMode::Overlay;
+    let mut text = crate::text_render::TextRenderer::new();
 
     for k in 0..plan.frames {
         if progress.cancel.load(Ordering::Relaxed) {
@@ -265,9 +266,14 @@ fn run(inputs: &[Option<Input>; 2], s: &Settings, progress: &Progress) -> Result
                 let (Some(track), Some(rect)) = (tracks[i].as_ref(), plan.rects[i]) else { continue };
                 let Some(cur) = &track.cur else { continue };
                 let frame = track.input.info.frame_index(cur.pts);
-                let marks: Vec<&Mark> =
-                    track.input.layers.iter().filter(|l| l.shown_at(frame)).flat_map(|l| l.marks.iter()).collect();
-                crate::layers::rasterize(&marks, &mut canvas, w, h, rect);
+                // Each layer's lines, then its text on top, as on screen.
+                for layer in track.input.layers.iter().filter(|l| l.shown_at(frame)) {
+                    let marks: Vec<&Mark> = layer.marks.iter().filter(|m| m.tool != Tool::Text).collect();
+                    crate::layers::rasterize(&marks, &mut canvas, w, h, rect);
+                    for m in layer.marks.iter().filter(|m| m.tool == Tool::Text) {
+                        text.draw(m, &mut canvas, w, h, rect);
+                    }
+                }
             }
         }
         to_nv12(&canvas, &mut nv12, w, h, threads);
@@ -517,7 +523,6 @@ fn gcd(a: u32, b: u32) -> u32 {
 mod tests {
     //! DUO_TEST_EXPORT_A=a.mp4 DUO_TEST_EXPORT_B=b.mp4 cargo test --release export -- --nocapture
     use super::*;
-    use crate::layers::Tool;
 
     fn input(path: &str) -> Input {
         let (_, info) = unsafe {
@@ -544,6 +549,31 @@ mod tests {
         assert_eq!(fps_fraction(12.5), (25, 2));
     }
 
+    /// Writes a frame as a 24-bit BMP, to look at.
+    fn dump_bmp(img: &eframe::egui::ColorImage, path: &str) {
+        let [w, h] = img.resolution();
+        let row = (w * 3).div_ceil(4) * 4;
+        let mut out = Vec::with_capacity(54 + row * h);
+        let le32 = |v: u32| v.to_le_bytes();
+        out.extend_from_slice(b"BM");
+        out.extend_from_slice(&le32((54 + row * h) as u32));
+        out.extend_from_slice(&[0; 4]);
+        out.extend_from_slice(&le32(54));
+        out.extend_from_slice(&le32(40));
+        out.extend_from_slice(&le32(w as u32));
+        out.extend_from_slice(&le32(h as u32));
+        out.extend_from_slice(&[1, 0, 24, 0]);
+        out.extend_from_slice(&[0; 24]);
+        for y in (0..h).rev() {
+            for x in 0..w {
+                let c = img.pixels()[y * w + x];
+                out.extend_from_slice(&[c.b(), c.g(), c.r()]);
+            }
+            out.resize(out.len() + row - w * 3, 0);
+        }
+        std::fs::write(path, out).unwrap();
+    }
+
     #[test]
     fn export_composition() {
         let (Ok(a), Ok(b)) = (std::env::var("DUO_TEST_EXPORT_A"), std::env::var("DUO_TEST_EXPORT_B")) else {
@@ -565,7 +595,10 @@ mod tests {
             from: 70,
             to: 80,
             visible: true,
-            marks: vec![Mark { tool: Tool::Rect, points: vec![[0.5, 0.5], [0.9, 0.9]], color: [255, 0, 0, 255], width: 0.02 }],
+            marks: vec![
+                Mark { tool: Tool::Rect, points: vec![[0.5, 0.5], [0.9, 0.9]], color: [255, 0, 0, 255], width: 0.02, text: String::new() },
+                Mark { tool: Tool::Text, points: vec![[0.05, 0.05]], color: [255, 255, 0, 255], width: 0.05, text: "Comment\nline 2".into() },
+            ],
         }];
         let fps = fps_fraction(ia.info.fps);
         let out = dir.join("duo-export-a.mp4");
@@ -586,6 +619,11 @@ mod tests {
                 Read::Frame(sm) => {
                     let pic = src.convert(&sm, &pool).unwrap();
                     assert_eq!(frame_index(&pic), 60 + n * 2, "output frame {n}");
+                    if n == 6 {
+                        if let Ok(path) = std::env::var("DUO_TEST_DUMP") {
+                            dump_bmp(&crate::render::to_color_image(&pic), &path);
+                        }
+                    }
                     // The rectangle's top edge at 50% height, 70% width: red has V >> 128.
                     let (cx, cy) = ((pic.width * 7 / 10) / 2, (pic.height / 2) / 2);
                     if pic.uv[(cy * pic.width.div_ceil(2) + cx) * 2 + 1] > 180 {

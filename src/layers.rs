@@ -15,6 +15,8 @@ pub enum Tool {
     Rect,
     Ellipse,
     Eraser,
+    /// A text comment: `points[0]` is the top left of its box.
+    Text,
 }
 
 /// One drawn shape.
@@ -25,9 +27,18 @@ pub struct Mark {
     pub points: Vec<[f32; 2]>,
     /// sRGB colour with alpha.
     pub color: [u8; 4],
-    /// Line width as a fraction of the video height.
+    /// Line width (text: font size) as a fraction of the video height.
     pub width: f32,
+    /// The comment of a text mark.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub text: String,
 }
+
+/// A text comment sits on a dark rounded box: padding and corner radius in font sizes.
+pub const TEXT_PAD: [f32; 2] = [0.42, 0.22];
+pub const TEXT_RADIUS: f32 = 0.3;
+/// The box: black, this opaque.
+pub const TEXT_BG_ALPHA: u8 = 165;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Layer {
@@ -66,6 +77,11 @@ impl Mark {
         (self.width * height).max(1.0)
     }
 
+    /// Font size of a text mark in pixels for a video drawn `height` pixels tall.
+    pub fn font_px(&self, height: f32) -> f32 {
+        (self.width * height).max(3.0)
+    }
+
     /// The outline of the mark in pixels, for a video drawn in a `size` box at the origin.
     pub fn paths(&self, size: [f32; 2]) -> Vec<Path> {
         let px = |p: [f32; 2]| [p[0] * size[0], p[1] * size[1]];
@@ -76,6 +92,8 @@ impl Mark {
         }
         let (a, b) = (pts[0], *pts.last().unwrap());
         match self.tool {
+            // Drawn as text, not as lines.
+            Tool::Text => Vec::new(),
             Tool::Pen | Tool::Eraser => vec![open(pts)],
             Tool::Line => vec![open(vec![a, b])],
             Tool::Arrow => {
@@ -223,7 +241,7 @@ mod tests {
     fn rasterizes_a_line_inside_the_video_only() {
         let (w, h) = (40, 20);
         let mut canvas = vec![0u8; w * h * 4];
-        let mark = Mark { tool: Tool::Line, points: vec![[0.0, 0.5], [1.0, 0.5]], color: [255, 0, 0, 255], width: 0.2 };
+        let mark = Mark { tool: Tool::Line, points: vec![[0.0, 0.5], [1.0, 0.5]], color: [255, 0, 0, 255], width: 0.2, text: String::new() };
         // The video occupies the right half.
         rasterize(&[&mark], &mut canvas, w, h, [20.0, 0.0, 20.0, 20.0]);
         let px = |x: usize, y: usize| &canvas[(y * w + x) * 4..(y * w + x) * 4 + 3];
@@ -234,7 +252,7 @@ mod tests {
 
     #[test]
     fn eraser_hits_near_the_stroke() {
-        let mark = Mark { tool: Tool::Rect, points: vec![[0.1, 0.1], [0.9, 0.9]], color: [0; 4], width: 0.01 };
+        let mark = Mark { tool: Tool::Rect, points: vec![[0.1, 0.1], [0.9, 0.9]], color: [0; 4], width: 0.01, text: String::new() };
         assert!(mark.hit([100.0, 100.0], [10.0, 50.0], 2.0));
         assert!(!mark.hit([100.0, 100.0], [50.0, 50.0], 2.0));
     }

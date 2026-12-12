@@ -30,6 +30,7 @@ mod render;
 mod script;
 mod settings;
 mod stream;
+mod text_render;
 mod theme;
 mod widgets;
 

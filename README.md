@@ -6,10 +6,11 @@ DuoPlayer ships as a single portable `.exe`: there is nothing to install. Decodi
 
 ## Features
 
-- **Two layouts**: side by side, or B overlaid on A with adjustable opacity.
+- **Three layouts**: side by side, B overlaid on A with adjustable opacity, or a single video at full size to go through one clip on its own.
 - **Per-video trim and speed**: set a start and end for each video and a speed from 0.05× to 8×. The videos share one timeline, with optional looping.
 - **Frame-accurate**: step frame by frame. Scrubbing is instant in both directions because recently decoded frames are kept in memory.
-- **Overlay layers**: draw on a video with a pen, line, arrow, rectangle, ellipse or eraser, from a floating tool palette you can drag anywhere over the videos. Drawing supports undo and redo.
+- **Overlay layers**: draw on a video with a pen, line, arrow, rectangle, ellipse or eraser, or add text comments, from a floating tool palette you can drag anywhere over the videos. Drawing supports undo and redo.
+  - Text comments: click to type, drag to move, click one to edit it. Enter finishes and Shift+Enter starts a new line.
   - Each layer is shown on a range of frames of its video.
   - The layers are listed under the timeline, on the same time scale:
     - drag a range end to change it, or double-click it to type a frame;
@@ -29,12 +30,12 @@ DuoPlayer ships as a single portable `.exe`: there is nothing to install. Decodi
 | ← / → | previous / next frame |
 | Shift + ← / → | ±1 second |
 | Home / End | start / end |
-| 1 / 2 | side by side / overlay |
+| 1 / 2 / 3 | side by side / overlay / single video |
 | ↑ / ↓ | opacity of B |
 | S | swap A and B |
 | L | loop |
 | D | drawing on / off |
-| P / A / E | pen / arrow / eraser |
+| P / A / T / E | pen / arrow / text / eraser |
 | Ctrl + Z / Ctrl + Y | undo / redo drawing |
 | Ctrl + N / O / S | new / open / save project |
 | Ctrl + Shift + S | save project as |
@@ -105,9 +106,10 @@ DuoPlayer is free software: you can redistribute it and/or modify it under the t
 DuoPlayer — плеер для Windows, который показывает два видео одновременно: рядом или наложением с регулируемой прозрачностью.
 
 Возможности:
+- режим одного видео — разбирать один ролик отдельно;
 - у каждого видео своё начало, конец и скорость;
 - пошаговый просмотр по кадрам и мгновенная перемотка в обе стороны;
-- слои с рисованием поверх видео, каждый на заданном диапазоне кадров;
+- слои с рисованием и текстовыми комментариями поверх видео, каждый на заданном диапазоне кадров;
 - проекты `.duo` — со ссылками на видео или со встроенными видео;
 - экспорт результата в MP4.
 

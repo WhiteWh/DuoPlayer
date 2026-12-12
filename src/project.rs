@@ -31,6 +31,8 @@ const APP: &str = "DuoPlayer";
 pub enum ViewMode {
     SideBySide,
     Overlay,
+    /// One video, full size.
+    Single,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -73,13 +75,20 @@ pub struct ProjectData {
     pub opacity: f32,
     pub looping: bool,
     pub slots: [Option<SlotData>; 2],
+    /// The video shown in the single mode.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub single: usize,
     #[serde(default)]
     pub layers: Vec<Layer>,
 }
 
+fn is_zero(v: &usize) -> bool {
+    *v == 0
+}
+
 impl ProjectData {
     pub fn new(mode: ViewMode, opacity: f32, looping: bool, slots: [Option<SlotData>; 2], layers: Vec<Layer>) -> Self {
-        Self { app: APP.into(), version: VERSION, mode, opacity, looping, slots, layers }
+        Self { app: APP.into(), version: VERSION, mode, opacity, looping, slots, single: 0, layers }
     }
 }
 

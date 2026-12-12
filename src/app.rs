@@ -156,6 +156,8 @@ enum After {
 pub struct App {
     slots: [Slot; 2],
     mode: ViewMode,
+    /// The video shown in the single mode.
+    single: usize,
     opacity: f32,
     playing: bool,
     looping: bool,
@@ -164,6 +166,8 @@ pub struct App {
     last_tick: Option<Instant>,
     /// While scrubbing: whether playback should resume afterwards.
     scrub_resume: Option<bool>,
+    /// Width of the start / end fields as last drawn: with icons, with text.
+    trim_w: [Option<f32>; 2],
     pending_drop: Option<PathBuf>,
     gpu: Arc<Mutex<Gpu>>,
     settings: Settings,
@@ -198,12 +202,14 @@ impl App {
         let mut app = Self {
             slots: [Slot::empty(), Slot::empty()],
             mode: ViewMode::SideBySide,
+            single: 0,
             opacity: 0.5,
             playing: false,
             looping: true,
             t: 0.0,
             last_tick: None,
             scrub_resume: None,
+            trim_w: [None; 2],
             pending_drop: None,
             gpu: Arc::default(),
             settings: Settings::load(),
@@ -233,12 +239,17 @@ impl App {
         self.settings.lang.tr()
     }
 
+    /// Whether video `i` is part of the view: both are, except in the single mode.
+    fn in_use(&self, i: usize) -> bool {
+        self.mode != ViewMode::Single || i == self.single
+    }
+
     fn total(&self) -> f64 {
-        self.slots.iter().map(Slot::length).fold(0.0, f64::max)
+        (0..2).filter(|&i| self.in_use(i)).map(|i| self.slots[i].length()).fold(0.0, f64::max)
     }
 
     fn any_ready(&self) -> bool {
-        self.slots.iter().any(Slot::ready)
+        (0..2).any(|i| self.in_use(i) && self.slots[i].ready())
     }
 
     /// Whether a dialog is open (keyboard shortcuts are off).
@@ -306,6 +317,7 @@ impl App {
         }
         match files.as_slice() {
             [] => {}
+            [one] if self.mode == ViewMode::Single => self.load(self.single, MediaSource::File(one.clone()), ctx),
             [one] => {
                 if let Some(idx) = self.slots.iter().position(|s| s.video.is_none()) {
                     self.load(idx, MediaSource::File(one.clone()), ctx);
@@ -439,6 +451,9 @@ impl App {
             if i.consume_key(none, Key::Num1) {
                 actions.push(Action::Mode(ViewMode::SideBySide));
             }
+            if i.consume_key(none, Key::Num3) {
+                actions.push(Action::Mode(ViewMode::Single));
+            }
             if i.consume_key(none, Key::Num2) {
                 actions.push(Action::Mode(ViewMode::Overlay));
             }
@@ -457,7 +472,12 @@ impl App {
             if i.consume_key(none, Key::D) {
                 draw = true;
             }
-            for (key, t) in [(Key::P, crate::layers::Tool::Pen), (Key::A, crate::layers::Tool::Arrow), (Key::E, crate::layers::Tool::Eraser)] {
+            for (key, t) in [
+                (Key::P, crate::layers::Tool::Pen),
+                (Key::A, crate::layers::Tool::Arrow),
+                (Key::T, crate::layers::Tool::Text),
+                (Key::E, crate::layers::Tool::Eraser),
+            ] {
                 if i.consume_key(none, key) {
                     tool = Some(t);
                 }
@@ -514,7 +534,12 @@ impl App {
         let now = Instant::now();
         let dt = self.last_tick.map_or(0.0, |l| (now - l).as_secs_f64()).min(0.25);
         self.last_tick = Some(now);
-        let waiting = self.slots.iter().any(|s| s.video.as_ref().is_some_and(Video::waiting));
+        // The single mode shows one video: it is the one that is waited for.
+        if self.mode == ViewMode::Single && self.slots[self.single].video.is_none() && self.slots[1 - self.single].video.is_some() {
+            self.single = 1 - self.single;
+        }
+        let in_use = [self.in_use(0), self.in_use(1)];
+        let waiting = (0..2).any(|i| in_use[i] && self.slots[i].video.as_ref().is_some_and(Video::waiting));
         if self.playing && !waiting && self.scrub_resume.is_none() {
             self.t += dt;
             let total = self.total();
@@ -535,7 +560,7 @@ impl App {
         let t = self.t;
         let gpu_failed = self.gpu.lock().unwrap_or_else(|e| e.into_inner()).failed();
         for (i, slot) in self.slots.iter_mut().enumerate() {
-            if !slot.ready() {
+            if !slot.ready() || !in_use[i] {
                 continue;
             }
             slot.pos = slot.media_time(t);
@@ -561,13 +586,15 @@ impl App {
 
     /// The project as it is now.
     fn project_data(&self) -> ProjectData {
-        ProjectData::new(
+        let mut data = ProjectData::new(
             self.mode,
             self.opacity,
             self.looping,
             self.slots.each_ref().map(Slot::data),
             self.layers.list.clone(),
-        )
+        );
+        data.single = self.single;
+        data
     }
 
     fn snapshot(&self) -> Snapshot {
@@ -580,6 +607,7 @@ impl App {
             s.reset();
         }
         self.mode = ViewMode::SideBySide;
+        self.single = 0;
         self.opacity = 0.5;
         self.looping = true;
         self.t = 0.0;
@@ -597,6 +625,7 @@ impl App {
                 self.new_project();
                 let d = loaded.data;
                 self.mode = d.mode;
+                self.single = d.single.min(1);
                 self.opacity = d.opacity.clamp(0.0, 1.0);
                 self.looping = d.looping;
                 for (i, (data, source)) in d.slots.into_iter().zip(loaded.sources).enumerate() {
@@ -683,6 +712,7 @@ impl eframe::App for App {
                 self.layer_list(ui, track);
             });
         egui::CentralPanel::no_frame().show(ui, |ui| self.viewport(ui));
+        self.text_editor(&ctx);
         self.draw_palette(&ctx);
 
         self.drop_hint(&ctx);
@@ -736,13 +766,41 @@ impl App {
         self.project_button(ui);
         ui.add_space(14.0);
 
-        let mut mode = if self.mode == ViewMode::SideBySide { 0 } else { 1 };
+        const MODES: [ViewMode; 3] = [ViewMode::SideBySide, ViewMode::Overlay, ViewMode::Single];
+        let mut mode = MODES.iter().position(|&m| m == self.mode).unwrap_or(0);
         let options = [
             (Icon::SideBySide, if compact { "" } else { tr.side_by_side }, tr.side_by_side_tip),
             (Icon::Overlay, if compact { "" } else { tr.overlay }, tr.overlay_tip),
+            (Icon::Single, if compact { "" } else { tr.single }, tr.single_tip),
         ];
         if widgets::segmented(ui, &options, &mut mode) {
-            self.mode = if mode == 0 { ViewMode::SideBySide } else { ViewMode::Overlay };
+            self.mode = MODES[mode];
+        }
+
+        // Which video the single mode shows, when there are two.
+        if self.mode == ViewMode::Single && self.slots.iter().all(|s| s.video.is_some()) {
+            ui.add_space(8.0);
+            ui.spacing_mut().item_spacing.x = 2.0;
+            for i in 0..2 {
+                let (r, resp) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::click());
+                let on = self.single == i;
+                let p = ui.painter();
+                if on {
+                    p.rect_filled(r, 7.0, SLOT_COLORS[i].gamma_multiply(0.22));
+                } else if resp.hovered() {
+                    p.rect_filled(r, 7.0, FIELD_HOVER);
+                }
+                let badge = p.with_clip_rect(r);
+                widgets::badge(&badge, r.center(), 9.0, i);
+                if !on {
+                    p.circle_filled(r.center(), 9.5, Color32::from_black_alpha(if resp.hovered() { 60 } else { 120 }));
+                }
+                let name = &self.slots[i].name;
+                if resp.on_hover_text(format!("{} — {name}", fill(tr.show_video, &[&SLOT_NAMES[i]]))).on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                    self.single = i;
+                }
+            }
+            ui.spacing_mut().item_spacing.x = 8.0;
         }
 
         if self.mode == ViewMode::Overlay {
@@ -863,7 +921,7 @@ impl App {
                 .slots
                 .iter()
                 .enumerate()
-                .filter(|(_, s)| s.ready())
+                .filter(|&(i, s)| s.ready() && self.in_use(i))
                 .map(|(i, s)| (s.length(), SLOT_COLORS[i]))
                 .collect();
             let out = widgets::timeline(ui, width, self.t, total, &spans);
@@ -888,6 +946,10 @@ impl App {
     }
 
     fn slot_cards(&mut self, ui: &mut Ui) {
+        if self.mode == ViewMode::Single {
+            self.slot_card(ui, self.single);
+            return;
+        }
         ui.columns(2, |cols| {
             for (i, col) in cols.iter_mut().enumerate() {
                 self.slot_card(col, i);
@@ -903,15 +965,23 @@ impl App {
             .fill(CARD)
             .stroke(Stroke::new(1.0, BORDER))
             .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::same(12))
+            .inner_margin(Margin { left: 12, right: 12, top: 9, bottom: 10 })
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.spacing_mut().item_spacing.y = 8.0;
+                ui.spacing_mut().item_spacing.y = 6.0;
+                let ready = self.slots[idx].ready();
+                // Until the video opens its length is unknown: the fields would clamp the trim a
+                // project set. They are shown disabled and the values are kept.
+                let kept = {
+                    let s = &self.slots[idx];
+                    (s.start, s.end, s.speed, self.t)
+                };
 
-                // Header: badge, name, position, buttons.
+                // Header: badge, name, speed, position, buttons.
                 let mut open = false;
                 let mut close = false;
-                ui.allocate_ui_with_layout(vec2(ui.available_width(), 28.0), Layout::right_to_left(Align::Center), |ui| {
+                let card_w = ui.available_width();
+                ui.allocate_ui_with_layout(vec2(card_w, 28.0), Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     let has_video = self.slots[idx].video.is_some();
                     if has_video {
@@ -927,6 +997,14 @@ impl App {
                         ui.label(RichText::new(fmt_time(slot.pos, 3)).font(semibold(13.5)).color(color))
                             .on_hover_text(tr.position_tip);
                     }
+                    if has_video {
+                        ui.add_space(10.0);
+                        // What is left beside the buttons, the position and a name of a few
+                        // words; from the card's width, so both cards look the same.
+                        let room = card_w - 470.0;
+                        ui.add_enabled_ui(ready, |ui| self.speed_control(ui, idx, room));
+                    }
+                    let slot = &self.slots[idx];
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         let (r, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
                         widgets::badge(ui.painter(), r.center(), 11.0, idx);
@@ -950,7 +1028,7 @@ impl App {
                     self.clear(idx);
                 }
 
-                // Meta line.
+                // Meta line, with the start and end at its right.
                 let slot = &self.slots[idx];
                 let meta = if let Some(err) = slot.error() {
                     RichText::new(error_text(tr, err)).color(DANGER)
@@ -975,121 +1053,246 @@ impl App {
                 } else {
                     RichText::new(tr.empty_hint).color(TEXT_FAINT)
                 };
-                ui.add(Label::new(meta.size(12.5)).truncate());
-
-                let ready = slot.ready();
-                if ready {
-                    self.slot_controls(ui, idx);
+                let meta = meta.size(12.5);
+                if slot.video.is_none() {
+                    ui.add(Label::new(meta).truncate());
+                    ui.add_enabled_ui(false, |ui| self.trim_controls(ui, idx));
                 } else {
-                    // Until the video opens its length is unknown: the fields would clamp the
-                    // trim a project set. Show them disabled and keep the values.
-                    let s = &self.slots[idx];
-                    let kept = (s.start, s.end, s.speed, self.t);
-                    ui.add_enabled_ui(false, |ui| self.slot_controls(ui, idx));
+                    self.trim_row(ui, idx, meta, ready);
+                    ui.add_enabled_ui(ready, |ui| self.trim_controls(ui, idx));
+                }
+                if !ready {
                     let s = &mut self.slots[idx];
                     (s.start, s.end, s.speed, self.t) = kept;
                 }
             });
     }
 
-    fn slot_controls(&mut self, ui: &mut Ui, idx: usize) {
+    /// Speed presets and a custom value, or, when there is no room for them, one button that
+    /// opens the presets and drags to adjust.
+    fn speed_control(&mut self, ui: &mut Ui, idx: usize, room: f32) {
         let tr = self.tr();
+        let gap = 4.0;
+        let chips: f32 = SPEED_PRESETS.iter().map(|&v| widgets::chip_width(ui, &fmt_speed(v)) + gap).sum::<f32>();
+        let custom = 58.0;
+        let label = ui.painter().layout_no_wrap(tr.speed.to_owned(), regular(13.0), TEXT).size().x + 8.0;
+        let slot = &mut self.slots[idx];
+        if room >= chips + custom {
+            let with_label = room >= label + chips + custom;
+            let width = chips + custom + if with_label { label } else { 0.0 };
+            ui.allocate_ui_with_layout(vec2(width, 28.0), Layout::left_to_right(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                if with_label {
+                    ui.label(RichText::new(tr.speed).color(TEXT_DIM));
+                    ui.add_space(8.0 - gap);
+                }
+                for &v in SPEED_PRESETS {
+                    if widgets::chip(ui, &fmt_speed(v), (slot.speed - v).abs() < 1e-9).on_hover_text(tr.speed).clicked() {
+                        slot.speed = v;
+                    }
+                }
+                ui.add_sized(
+                    [custom - gap, 26.0],
+                    DragValue::new(&mut slot.speed)
+                        .range(0.05..=8.0)
+                        .speed(0.01)
+                        .max_decimals(3)
+                        .custom_formatter(|v, _| fmt_speed(v)),
+                )
+                .on_hover_text(tr.custom_speed_tip);
+            });
+            return;
+        }
+
+        // Compact: "1× ⌄".
+        let text = fmt_speed(slot.speed);
+        let g = ui.painter().layout_no_wrap(text, semibold(13.0), TEXT);
+        let (rect, resp) = ui.allocate_exact_size(vec2(g.size().x + 34.0, 26.0), Sense::click_and_drag());
+        let enabled = ui.is_enabled();
+        let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
+        let fill = if !enabled {
+            FIELD.gamma_multiply(0.6)
+        } else if open || resp.is_pointer_button_down_on() {
+            FIELD_ACTIVE
+        } else if resp.hovered() {
+            FIELD_HOVER
+        } else {
+            FIELD
+        };
+        let p = ui.painter();
+        p.rect_filled(rect, 13.0, fill);
+        let fg = if enabled { TEXT } else { TEXT_FAINT };
+        p.galley(pos2(rect.left() + 11.0, rect.center().y - g.size().y / 2.0), g, fg);
+        let c = pos2(rect.right() - 13.0, rect.center().y);
+        p.add(egui::Shape::line(vec![c + vec2(-3.5, -1.5), c + vec2(0.0, 2.0), c + vec2(3.5, -1.5)], Stroke::new(1.4, TEXT_DIM)));
+        if resp.dragged() {
+            let v = (slot.speed + resp.drag_delta().x as f64 * 0.01).clamp(0.05, 8.0);
+            slot.speed = (v * 100.0).round() / 100.0;
+        }
+        let resp = if enabled {
+            resp.on_hover_text(tr.speed_menu_tip).on_hover_cursor(CursorIcon::ResizeHorizontal)
+        } else {
+            resp
+        };
+        egui::Popup::menu(&resp).width(150.0).show(|ui| {
+            for &v in SPEED_PRESETS {
+                if widgets::menu_item(ui, None, &fmt_speed(v), "", (slot.speed - v).abs() < 1e-9).clicked() {
+                    slot.speed = v;
+                }
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.add_space(8.0);
+                ui.label(RichText::new(tr.custom_speed).color(TEXT_DIM));
+                ui.add_sized(
+                    [64.0, 26.0],
+                    DragValue::new(&mut slot.speed)
+                        .range(0.05..=8.0)
+                        .speed(0.01)
+                        .max_decimals(3)
+                        .custom_formatter(|v, _| fmt_speed(v)),
+                )
+                .on_hover_text(tr.custom_speed_tip);
+            });
+        });
+    }
+
+    /// The meta line and the start / end fields: in one row when they fit, with "from here" /
+    /// "to here" as text or, when short of room, as icons; else in two rows. The choice depends
+    /// on the card's width only, so both cards look the same.
+    fn trim_row(&mut self, ui: &mut Ui, idx: usize, meta: RichText, ready: bool) {
+        let tr = self.tr();
+        let avail = ui.available_width();
+        // The fields' widths as last drawn; estimates until then.
+        let label = |t: &str| ui.painter().layout_no_wrap(t.to_owned(), regular(13.0), TEXT).size().x;
+        let fields = label(tr.start) + label(tr.end) + 2.0 * TIME_FIELD_W + 26.0 + 8.0 * 6.0;
+        let text_w = self.trim_w[1].unwrap_or(fields + widgets::chip_width(ui, tr.from_here) + widgets::chip_width(ui, tr.to_here));
+        let icon_w = self.trim_w[0].unwrap_or(fields + 60.0);
+        const META_ROOM: f32 = 250.0;
+        let (one_row, text) = if avail - text_w >= META_ROOM {
+            (true, true)
+        } else if avail - icon_w >= META_ROOM {
+            (true, false)
+        } else {
+            (false, text_w <= avail)
+        };
+        let fields_row = |ui: &mut Ui, this: &mut Self| {
+            let w = if text { text_w } else { icon_w };
+            let inner = ui.allocate_ui_with_layout(vec2(w, 26.0), Layout::left_to_right(Align::Center), |ui| {
+                ui.add_enabled_ui(ready, |ui| this.trim_fields(ui, idx, text));
+                ui.min_rect().width()
+            });
+            this.trim_w[text as usize] = Some(inner.inner);
+        };
+        if one_row {
+            ui.allocate_ui_with_layout(vec2(avail, 26.0), Layout::right_to_left(Align::Center), |ui| {
+                fields_row(ui, self);
+                ui.add_space(10.0);
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(Label::new(meta).truncate());
+                });
+            });
+        } else {
+            ui.add(Label::new(meta).truncate());
+            ui.horizontal(|ui| fields_row(ui, self));
+        }
+    }
+
+    fn trim_fields(&mut self, ui: &mut Ui, idx: usize, text: bool) {
+        let tr = self.tr();
+        let slot = &mut self.slots[idx];
+        let duration = slot.duration();
+        let fd = slot.frame_dur();
+        let shown = slot.shown_frame();
+        let (mut start_edit, mut end_edit, mut reset) = (false, false, false);
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.label(RichText::new(tr.start).color(TEXT_DIM));
+        let max_start = (slot.end - fd).max(0.0);
+        if time_field(ui, &mut slot.start, 0.0..=max_start, tr).changed() {
+            start_edit = true;
+        }
+        let from = if text { widgets::chip(ui, tr.from_here, false).on_hover_text(tr.from_here_tip) } else { widgets::icon_chip(ui, Icon::MarkIn, tr.from_here_tip) };
+        if from.clicked() {
+            if let Some((pts, _)) = shown {
+                slot.start = pts.clamp(0.0, max_start);
+                start_edit = true;
+            }
+        }
+        ui.add_space(6.0);
+        ui.label(RichText::new(tr.end).color(TEXT_DIM));
+        let min_end = (slot.start + fd).min(duration);
+        if time_field(ui, &mut slot.end, min_end..=duration.max(min_end), tr).changed() {
+            end_edit = true;
+        }
+        let to = if text { widgets::chip(ui, tr.to_here, false).on_hover_text(tr.to_here_tip) } else { widgets::icon_chip(ui, Icon::MarkOut, tr.to_here_tip) };
+        if to.clicked() {
+            if let Some((pts, dur)) = shown {
+                slot.end = (pts + dur).clamp(min_end, duration.max(min_end));
+                end_edit = true;
+            }
+        }
+        // Always the same width, so the row does not jump when the trim changes.
+        let trimmed = slot.ready() && (slot.start > 0.0 || slot.end < duration);
+        let (r, _) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
+        if trimmed {
+            let resp = ui.interact(r, Id::unique(("reset-trim", idx)), Sense::click());
+            let p = ui.painter();
+            if resp.hovered() {
+                p.rect_filled(r, 7.0, FIELD_HOVER);
+            }
+            widgets::paint_icon(p, r.center(), 6.0, Icon::Close, if resp.hovered() { TEXT } else { TEXT_DIM });
+            reset = resp.on_hover_text(tr.reset_trim).on_hover_cursor(CursorIcon::PointingHand).clicked();
+        }
+        if reset {
+            slot.start = 0.0;
+            slot.end = duration;
+        }
+        // Trimming re-aligns the playhead so the edited edge is on screen.
+        let len = slot.length();
+        if start_edit || end_edit {
+            self.playing = false;
+        }
+        if start_edit || reset {
+            self.t = 0.0;
+        }
+        if end_edit {
+            self.t = len.max(0.0);
+        }
+    }
+
+    /// The trim bar.
+    fn trim_controls(&mut self, ui: &mut Ui, idx: usize) {
         let color = SLOT_COLORS[idx];
         let slot = &mut self.slots[idx];
         let duration = slot.duration();
         let fd = slot.frame_dur();
         let shown = slot.shown_frame();
         let mut retime: Option<f64> = None; // new playhead (timeline time)
-        let mut start_edit = false;
-        let mut end_edit = false;
 
-        // Trim bar. The playhead, unless the picture is still catching up with it (then the
-        // picture's time). Before the first frame (B-frame delay) the playhead stays put.
+        // The playhead, unless the picture is still catching up with it (then the picture's
+        // time). Before the first frame (B-frame delay) the playhead stays put.
         let pos = slot.ready().then(|| shown.map_or(slot.pos, |(p, d)| if slot.pos < p + d { slot.pos } else { p }));
         let out = widgets::trim_bar(ui, Id::unique(("trim", idx)), duration, &mut slot.start, &mut slot.end, fd, pos, color);
-        start_edit |= out.start_changed;
-        end_edit |= out.end_changed;
         if let Some(v) = out.seek {
             if v >= slot.start && v <= slot.end {
                 retime = Some((v - slot.start) / slot.speed);
             }
         }
-        let trim_drag_started = out.drag_started;
-        let trim_drag_stopped = out.drag_stopped;
-
-        // Start / end.
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            ui.label(RichText::new(tr.start).color(TEXT_DIM));
-            let max_start = (slot.end - fd).max(0.0);
-            if time_field(ui, &mut slot.start, 0.0..=max_start, tr).changed() {
-                start_edit = true;
-            }
-            if widgets::chip(ui, tr.from_here, false).on_hover_text(tr.from_here_tip).clicked() {
-                if let Some((pts, _)) = shown {
-                    slot.start = pts.clamp(0.0, max_start);
-                    start_edit = true;
-                }
-            }
-            ui.add_space(10.0);
-            ui.label(RichText::new(tr.end).color(TEXT_DIM));
-            let min_end = (slot.start + fd).min(duration);
-            if time_field(ui, &mut slot.end, min_end..=duration.max(min_end), tr).changed() {
-                end_edit = true;
-            }
-            if widgets::chip(ui, tr.to_here, false).on_hover_text(tr.to_here_tip).clicked() {
-                if let Some((pts, dur)) = shown {
-                    slot.end = (pts + dur).clamp(min_end, duration.max(min_end));
-                    end_edit = true;
-                }
-            }
-            if slot.ready() && (slot.start > 0.0 || slot.end < duration) {
-                ui.add_space(4.0);
-                if widgets::icon_button(ui, Icon::Close, 26.0, tr.reset_trim).clicked() {
-                    slot.start = 0.0;
-                    slot.end = duration;
-                    retime = Some(0.0);
-                }
-            }
-        });
-
-        // Speed.
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            ui.label(RichText::new(tr.speed).color(TEXT_DIM));
-            for &v in SPEED_PRESETS {
-                if widgets::chip(ui, &fmt_speed(v), (slot.speed - v).abs() < 1e-9).clicked() {
-                    slot.speed = v;
-                }
-            }
-            ui.add_space(4.0);
-            ui.add_sized(
-                [72.0, 26.0],
-                DragValue::new(&mut slot.speed)
-                    .range(0.05..=8.0)
-                    .speed(0.01)
-                    .max_decimals(3)
-                    .custom_formatter(|v, _| fmt_speed(v)),
-            )
-            .on_hover_text(tr.custom_speed_tip);
-        });
-
-        // Trimming re-aligns the playhead so the edited edge is on screen.
-        if start_edit {
+        if out.start_changed {
             retime = Some(0.0);
         }
-        if end_edit {
+        if out.end_changed {
             retime = Some(slot.length());
         }
-        if trim_drag_started {
+        if out.drag_started {
             self.scrub_resume.get_or_insert(self.playing);
             self.playing = false;
         }
-        if trim_drag_stopped {
+        if out.drag_stopped {
             self.playing = self.scrub_resume.take().unwrap_or(false);
             self.last_tick = None;
         }
-        if start_edit || end_edit {
+        if out.start_changed || out.end_changed {
             self.playing = false;
         }
         if let Some(t) = retime {
@@ -1101,13 +1304,22 @@ impl App {
         let tr = self.tr();
         let rect = ui.available_rect_before_wrap();
         self.layers.viewport = rect;
+        self.layers.video_rects = [None, None];
         ui.painter().rect_filled(rect, 0.0, BG);
         let area = rect.shrink2(vec2(14.0, 10.0));
         let both_empty = self.slots.iter().all(|s| s.video.is_none());
         // Where each video is on screen, for drawing.
         let mut rects: [Option<Rect>; 2] = [None, None];
 
-        if self.mode == ViewMode::SideBySide || both_empty {
+        if self.mode == ViewMode::Single {
+            let i = self.single;
+            if self.slots[i].video.is_some() {
+                self.paint_video(ui, area, i, 1.0);
+                rects[i] = self.video_rect(ui, area, i);
+            } else {
+                self.placeholder(ui, area, i);
+            }
+        } else if self.mode == ViewMode::SideBySide || both_empty {
             let gap = 10.0;
             let w = (area.width() - gap) / 2.0;
             for i in 0..2 {
@@ -1133,10 +1345,15 @@ impl App {
                 self.paint_layers(ui, r, i);
             }
         }
+        self.layers.video_rects = rects;
         if self.layers.open {
             self.draw_input(ui, area, rects);
         }
-        if self.mode == ViewMode::SideBySide || both_empty {
+        if self.mode == ViewMode::Single {
+            if self.slots[self.single].video.is_some() {
+                self.video_label(ui, area, self.single, Align2::LEFT_TOP);
+            }
+        } else if self.mode == ViewMode::SideBySide || both_empty {
             for i in 0..2 {
                 if self.slots[i].video.is_some() {
                     let w = (area.width() - 10.0) / 2.0;
@@ -1225,7 +1442,7 @@ impl App {
         let speed = ((slot.speed - 1.0).abs() > 1e-9)
             .then(|| p.layout_no_wrap(fmt_speed(slot.speed), semibold(12.5), SLOT_COLORS[idx]));
         let speed_w = speed.as_ref().map_or(0.0, |g| g.size().x + 8.0);
-        let share = if self.mode == ViewMode::SideBySide { 0.9 } else { 0.45 };
+        let share = if self.mode == ViewMode::Overlay { 0.45 } else { 0.9 };
         let max_w = (r.width() * share).max(90.0);
         let mut job = egui::text::LayoutJob::simple_singleline(slot.name.clone(), regular(12.5), TEXT);
         job.wrap = egui::text::TextWrapping::truncate_at_width((max_w - 40.0 - speed_w).max(30.0));
@@ -1376,9 +1593,11 @@ fn modal_frame() -> Frame {
 }
 
 /// Time input in `m:ss.mmm`, draggable.
+const TIME_FIELD_W: f32 = 84.0;
+
 fn time_field(ui: &mut Ui, value: &mut f64, range: std::ops::RangeInclusive<f64>, tr: &Tr) -> egui::Response {
     ui.add_sized(
-        [92.0, 26.0],
+        [TIME_FIELD_W, 26.0],
         DragValue::new(value)
             .range(range)
             .speed(0.01)

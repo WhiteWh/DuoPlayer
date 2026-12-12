@@ -42,6 +42,10 @@ pub enum Icon {
     Embed,
     Draw,
     Help,
+    MarkIn,
+    MarkOut,
+    Single,
+    Text,
 }
 
 fn tri(p: &Painter, pts: [Pos2; 3], color: Color32) {
@@ -70,6 +74,14 @@ pub fn paint_icon(p: &Painter, c: Pos2, s: f32, icon: Icon, color: Color32) {
         Icon::StepFwd => {
             p.rect_filled(Rect::from_min_max(at(-0.75, -0.7), at(-0.5, 0.7)), 1.0, color);
             tri(p, [at(-0.35, -0.7), at(0.7, 0.0), at(-0.35, 0.7)], color);
+        }
+        Icon::MarkIn | Icon::MarkOut => {
+            // "[←" and "→]": the start or the end moves to the current frame.
+            let d = if icon == Icon::MarkIn { 1.0 } else { -1.0 };
+            let x = -0.62 * d;
+            p.add(Shape::line(vec![at(x + 0.32 * d, -0.75), at(x, -0.75), at(x, 0.75), at(x + 0.32 * d, 0.75)], thin));
+            p.line_segment([at(-0.02 * d, 0.0), at(0.85 * d, 0.0)], thin);
+            tri(p, [at(-0.32 * d, 0.0), at(0.06 * d, -0.36), at(0.06 * d, 0.36)], color);
         }
         Icon::Loop => {
             // Two rounded half-loops with arrow heads, like a "repeat" sign.
@@ -114,6 +126,15 @@ pub fn paint_icon(p: &Painter, c: Pos2, s: f32, icon: Icon, color: Color32) {
             tri(p, [at(0.45, -0.7), at(0.9, -0.35), at(0.45, 0.0)], color);
             p.line_segment([at(0.8, 0.35), at(-0.55, 0.35)], thin);
             tri(p, [at(-0.45, 0.0), at(-0.9, 0.35), at(-0.45, 0.7)], color);
+        }
+        Icon::Text => {
+            // A "T".
+            p.line_segment([at(-0.7, -0.7), at(0.7, -0.7)], thin);
+            p.line_segment([at(0.0, -0.7), at(0.0, 0.75)], thin);
+            p.line_segment([at(-0.28, 0.75), at(0.28, 0.75)], thin);
+        }
+        Icon::Single => {
+            p.rect_stroke(Rect::from_min_max(at(-0.95, -0.6), at(0.95, 0.6)), s * 0.12, thin, StrokeKind::Middle);
         }
         Icon::SideBySide => {
             let r = s * 0.12;
@@ -318,6 +339,29 @@ pub fn play_button(ui: &mut Ui, playing: bool, enabled: bool, tooltip: &str) -> 
 }
 
 /// Rounded text button; `selected` renders it inverted.
+/// A chip with an icon instead of text.
+pub fn icon_chip(ui: &mut Ui, icon: Icon, tooltip: &str) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(30.0, 26.0), Sense::click());
+    let enabled = ui.is_enabled();
+    let (fill, color) = if !enabled {
+        (FIELD.gamma_multiply(0.6), TEXT_FAINT)
+    } else if resp.is_pointer_button_down_on() {
+        (FIELD_ACTIVE, TEXT)
+    } else if resp.hovered() {
+        (FIELD_HOVER, TEXT)
+    } else {
+        (FIELD, Color32::from_rgb(0xC9, 0xCD, 0xD6))
+    };
+    ui.painter().rect_filled(rect, 13.0, fill);
+    paint_icon(ui.painter(), rect.center(), 6.5, icon, color);
+    if enabled { resp.on_hover_text(tooltip).on_hover_cursor(CursorIcon::PointingHand) } else { resp }
+}
+
+/// Width of a [`chip`] with `text`.
+pub fn chip_width(ui: &Ui, text: &str) -> f32 {
+    ui.painter().layout_no_wrap(text.to_owned(), semibold(13.0), TEXT).size().x + 18.0
+}
+
 pub fn chip(ui: &mut Ui, text: &str, selected: bool) -> Response {
     let font = if selected { semibold(13.0) } else { regular(13.0) };
     let galley = ui.painter().layout_no_wrap(text.to_owned(), font, TEXT);

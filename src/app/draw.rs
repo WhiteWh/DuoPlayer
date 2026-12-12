@@ -5,7 +5,7 @@ use eframe::egui::{self, Color32, CornerRadius, CursorIcon, Frame, Id, Margin, P
 
 use super::App;
 use crate::i18n::fill;
-use crate::layers::{Layer, Mark, Tool};
+use crate::layers::{Layer, Mark, TEXT_BG_ALPHA, TEXT_PAD, TEXT_RADIUS, Tool};
 use crate::project::ViewMode;
 use crate::theme::*;
 use crate::widgets::{self, Icon};
@@ -21,6 +21,8 @@ const PALETTE: [[u8; 4]; 7] = [
 ];
 /// Line widths, in pixels of a 1080-pixel-tall video.
 const SIZES: [f32; 5] = [4.0, 7.0, 12.0, 20.0, 32.0];
+/// Font sizes of text comments, in pixels of a 1080-pixel-tall video.
+const TEXT_SIZES: [f32; 5] = [24.0, 32.0, 44.0, 60.0, 84.0];
 /// A new layer lasts this long, in seconds of its video.
 const NEW_LAYER_SECONDS: f64 = 2.0;
 const UNDO_DEPTH: usize = 100;
@@ -37,6 +39,8 @@ pub struct LayersState {
     /// Where the tools are: their top right corner from the top right of the video area.
     palette_offset: egui::Vec2,
     palette_size: egui::Vec2,
+    /// Where the tools are on screen (last frame).
+    palette_rect: Rect,
     pub list: Vec<Layer>,
     pub next_id: u64,
     /// The layer being drawn on.
@@ -55,6 +59,27 @@ pub struct LayersState {
     edit: Option<RangeEdit>,
     /// Scroll the list to this layer (just created).
     scroll_to: Option<u64>,
+    /// Where the videos are on screen (this frame).
+    pub video_rects: [Option<Rect>; 2],
+    /// A text comment being typed.
+    text_edit: Option<TextEditing>,
+    /// A text comment being moved: its layer and index, and where it was grabbed.
+    text_drag: Option<(u64, usize, [f32; 2])>,
+    /// The text comment last placed or edited: the colour and size picked apply to it.
+    text_sel: Option<(u64, usize)>,
+}
+
+struct TextEditing {
+    slot: usize,
+    target: Target,
+    /// The comment being changed (layer, index), or None for a new one.
+    existing: Option<(u64, usize)>,
+    /// Top left of the box, normalised.
+    pos: [f32; 2],
+    text: String,
+    color: [u8; 4],
+    width: f32,
+    focus: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -89,6 +114,7 @@ impl Default for LayersState {
             viewport: Rect::NOTHING,
             palette_offset: vec2(-12.0, 12.0),
             palette_size: vec2(240.0, 150.0),
+            palette_rect: Rect::NOTHING,
             list: Vec::new(),
             next_id: 1,
             active: None,
@@ -102,6 +128,10 @@ impl Default for LayersState {
             drag: None,
             edit: None,
             scroll_to: None,
+            video_rects: [None, None],
+            text_edit: None,
+            text_drag: None,
+            text_sel: None,
         }
     }
 }
@@ -154,6 +184,26 @@ fn color32(c: [u8; 4]) -> Color32 {
 }
 
 /// Paints `mark` for a video drawn in `rect`.
+/// The box of a text comment on a video drawn at `rect`, and its laid-out text.
+fn text_box(p: &Painter, rect: Rect, mark: &Mark) -> (Rect, std::sync::Arc<egui::Galley>) {
+    let font = mark.font_px(rect.height());
+    let g = p.layout_no_wrap(mark.text.clone(), regular(font), color32(mark.color));
+    let at = mark.points.first().copied().unwrap_or([0.0, 0.0]);
+    let min = rect.min + vec2(at[0] * rect.width(), at[1] * rect.height());
+    let pad = vec2(font * TEXT_PAD[0], font * TEXT_PAD[1]);
+    (Rect::from_min_size(min, g.size() + 2.0 * pad), g)
+}
+
+fn paint_text(p: &Painter, rect: Rect, mark: &Mark, selected: bool) {
+    let font = mark.font_px(rect.height());
+    let (r, g) = text_box(p, rect, mark);
+    p.rect_filled(r, font * TEXT_RADIUS, Color32::from_black_alpha(TEXT_BG_ALPHA));
+    p.galley(r.min + vec2(font * TEXT_PAD[0], font * TEXT_PAD[1]), g, color32(mark.color));
+    if selected {
+        p.rect_stroke(r.expand(2.0), font * TEXT_RADIUS + 2.0, Stroke::new(1.0, Color32::from_white_alpha(150)), egui::StrokeKind::Outside);
+    }
+}
+
 fn paint_mark(p: &Painter, rect: Rect, mark: &Mark) {
     let color = color32(mark.color);
     let w = mark.width_px(rect.height());
@@ -186,6 +236,7 @@ impl App {
         if let Some(prev) = l.undo.pop() {
             l.redo.push(std::mem::replace(&mut l.list, prev));
             l.stroke = None;
+            l.text_sel = None;
         }
     }
 
@@ -194,6 +245,7 @@ impl App {
         if let Some(next) = l.redo.pop() {
             l.undo.push(std::mem::replace(&mut l.list, next));
             l.stroke = None;
+            l.text_sel = None;
         }
     }
 
@@ -201,9 +253,17 @@ impl App {
     pub(super) fn paint_layers(&self, ui: &Ui, rect: Rect, idx: usize) {
         let Some(frame) = self.slots[idx].frame_no() else { return };
         let p = ui.painter_at(rect);
+        let editing = self.layers.text_edit.as_ref().and_then(|e| e.existing);
+        let selected = self.layers.text_sel.filter(|_| self.layers.open && self.layers.tool == Tool::Text);
         for layer in self.layers.list.iter().filter(|l| l.slot == idx && l.shown_at(frame)) {
-            for mark in &layer.marks {
+            // Lines first, the layer's text on top (as exported).
+            for mark in layer.marks.iter().filter(|m| m.tool != Tool::Text) {
                 paint_mark(&p, rect, mark);
+            }
+            for (i, mark) in layer.marks.iter().enumerate().filter(|(_, m)| m.tool == Tool::Text) {
+                if editing != Some((layer.id, i)) {
+                    paint_text(&p, rect, mark, selected == Some((layer.id, i)));
+                }
             }
         }
         if let Some(s) = self.layers.stroke.as_ref().filter(|s| s.slot == idx) {
@@ -246,6 +306,10 @@ impl App {
         let canvas = canvas.intersect(area);
         let resp = ui.interact(canvas, Id::unique("draw-canvas"), Sense::click_and_drag());
         let tool = self.layers.tool;
+        if tool == Tool::Text {
+            self.text_input(ui, &resp, rects);
+            return;
+        }
         if let Some(h) = resp.hover_pos() {
             if self.slot_at(h, rects).is_some() {
                 ui.ctx().set_cursor_icon(if tool == Tool::Eraser { CursorIcon::Cell } else { CursorIcon::Crosshair });
@@ -261,11 +325,11 @@ impl App {
                 let r = rects[slot].unwrap();
                 if tool == Tool::Eraser {
                     self.layers.erase_saved = false;
-                    self.erase_at(slot, frame, r, o);
+                    self.erase_at(ui.painter(), slot, frame, r, o);
                 } else {
                     let target = self.target_layer(slot, frame);
                     let width = SIZES[self.layers.size] / 1080.0;
-                    let mark = Mark { tool, points: vec![norm(r, o)], color: self.layers.color, width };
+                    let mark = Mark { tool, points: vec![norm(r, o)], color: self.layers.color, width, text: String::new() };
                     self.layers.stroke = Some(Stroke_ { slot, target, mark });
                 }
             }
@@ -275,7 +339,7 @@ impl App {
                 if tool == Tool::Eraser {
                     if let Some(slot) = self.slot_at(p, rects) {
                         let frame = self.slots[slot].frame_no().unwrap_or(0);
-                        self.erase_at(slot, frame, rects[slot].unwrap(), p);
+                        self.erase_at(ui.painter(), slot, frame, rects[slot].unwrap(), p);
                     }
                 } else if let Some(s) = &mut self.layers.stroke {
                     let r = rects[s.slot].unwrap_or(canvas);
@@ -311,28 +375,246 @@ impl App {
             return;
         }
         self.layers.checkpoint();
-        let id = match s.target {
-            Target::Layer(id) if self.layers.get(id).is_some() => id,
-            Target::Layer(_) => return,
-            Target::New { from, to } => {
-                let id = self.layers.next_id;
-                self.layers.next_id += 1;
-                self.layers.list.push(Layer { id, slot: s.slot, name: String::new(), from, to, visible: true, marks: Vec::new() });
-                self.layers.scroll_to = Some(id);
-                id
-            }
-        };
+        let Some(id) = self.resolve_target(s.slot, s.target) else { return };
         if let Some(layer) = self.layers.list.iter_mut().find(|l| l.id == id) {
             layer.marks.push(s.mark);
         }
         self.layers.active = Some(id);
     }
 
+    /// The layer a mark goes to, created if it is a new one.
+    fn resolve_target(&mut self, slot: usize, target: Target) -> Option<u64> {
+        match target {
+            Target::Layer(id) => self.layers.get(id).map(|l| l.id),
+            Target::New { from, to } => {
+                let id = self.layers.next_id;
+                self.layers.next_id += 1;
+                self.layers.list.push(Layer { id, slot, name: String::new(), from, to, visible: true, marks: Vec::new() });
+                self.layers.scroll_to = Some(id);
+                Some(id)
+            }
+        }
+    }
+
+    /// The text comment of video `slot` under `p`, topmost first.
+    fn text_at(&self, painter: &Painter, slot: usize, p: Pos2, rect: Rect) -> Option<(u64, usize)> {
+        let frame = self.slots[slot].frame_no()?;
+        self.layers.list.iter().rev().filter(|l| l.slot == slot && l.shown_at(frame)).find_map(|l| {
+            l.marks
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(_, m)| m.tool == Tool::Text && text_box(painter, rect, m).0.contains(p))
+                .map(|(i, _)| (l.id, i))
+        })
+    }
+
+    fn text_mark_mut(&mut self, (id, i): (u64, usize)) -> Option<&mut Mark> {
+        self.layers.list.iter_mut().find(|l| l.id == id)?.marks.get_mut(i).filter(|m| m.tool == Tool::Text)
+    }
+
+    /// The text tool: a click types a new comment or edits one; a drag moves one.
+    fn text_input(&mut self, ui: &mut Ui, resp: &egui::Response, rects: [Option<Rect>; 2]) {
+        let painter = ui.painter().clone();
+        let hover = resp.hover_pos().and_then(|h| Some((h, self.slot_at(h, rects)?)));
+        if let Some((h, slot)) = hover {
+            let on_text = self.text_at(&painter, slot, h, rects[slot].unwrap()).is_some();
+            ui.ctx().set_cursor_icon(if self.layers.text_drag.is_some() {
+                CursorIcon::Grabbing
+            } else if on_text {
+                CursorIcon::Move
+            } else {
+                CursorIcon::Text
+            });
+        }
+        if resp.drag_started() {
+            let origin = ui.input(|i| i.pointer.press_origin());
+            if let Some((o, slot)) = origin.and_then(|o| Some((o, self.slot_at(o, rects)?))) {
+                let r = rects[slot].unwrap();
+                if let Some(key) = self.text_at(&painter, slot, o, r) {
+                    self.commit_text();
+                    self.layers.checkpoint();
+                    let at = self.text_mark_mut(key).map(|m| m.points[0]).unwrap_or_default();
+                    let grab = [(o.x - r.left()) / r.width() - at[0], (o.y - r.top()) / r.height() - at[1]];
+                    self.layers.text_drag = Some((key.0, key.1, grab));
+                    self.layers.text_sel = Some(key);
+                    self.layers.active = Some(key.0);
+                    self.playing = false;
+                }
+            }
+        }
+        if let (Some((id, i, grab)), Some(p)) = (self.layers.text_drag, resp.interact_pointer_pos()) {
+            let slot = self.layers.get(id).map(|l| l.slot);
+            if let Some(r) = slot.and_then(|s| rects[s]) {
+                let at = [((p.x - r.left()) / r.width() - grab[0]).clamp(0.0, 0.98), ((p.y - r.top()) / r.height() - grab[1]).clamp(0.0, 0.98)];
+                if let Some(m) = self.text_mark_mut((id, i)) {
+                    m.points[0] = at;
+                }
+            }
+        }
+        if resp.drag_stopped() {
+            self.layers.text_drag = None;
+        }
+        if !resp.clicked() {
+            return;
+        }
+        // A click while typing only finishes the comment.
+        if self.layers.text_edit.is_some() {
+            self.commit_text();
+            return;
+        }
+        let Some(p) = resp.interact_pointer_pos() else { return };
+        let Some(slot) = self.slot_at(p, rects) else { return };
+        let r = rects[slot].unwrap();
+        self.playing = false;
+        if let Some(key) = self.text_at(&painter, slot, p, r) {
+            let Some(m) = self.text_mark_mut(key) else { return };
+            let (pos, text, color, width) = (m.points[0], m.text.clone(), m.color, m.width);
+            self.layers.text_edit = Some(TextEditing { slot, target: Target::Layer(key.0), existing: Some(key), pos, text, color, width, focus: true });
+            self.layers.text_sel = Some(key);
+            return;
+        }
+        let frame = self.slots[slot].frame_no().unwrap_or(0);
+        let target = self.target_layer(slot, frame);
+        let width = TEXT_SIZES[self.layers.size] / 1080.0;
+        let font = width * r.height();
+        // The caret where the click was.
+        let at = p - vec2(font * TEXT_PAD[0], font * (TEXT_PAD[1] + 0.6));
+        let pos = [((at.x - r.left()) / r.width()).clamp(0.0, 0.98), ((at.y - r.top()) / r.height()).clamp(0.0, 0.98)];
+        self.layers.text_edit =
+            Some(TextEditing { slot, target, existing: None, pos, text: String::new(), color: self.layers.color, width, focus: true });
+    }
+
+    /// Ends typing: keeps the comment, or removes it when it was emptied.
+    fn commit_text(&mut self) {
+        let Some(e) = self.layers.text_edit.take() else { return };
+        let text = e.text.trim_end().to_owned();
+        let empty = text.trim().is_empty();
+        match e.existing {
+            Some(key) => {
+                let Some(m) = self.text_mark_mut(key) else { return };
+                if !empty && m.text == text && m.color == e.color && m.width == e.width {
+                    return;
+                }
+                self.layers.checkpoint();
+                if empty {
+                    if let Some(l) = self.layers.list.iter_mut().find(|l| l.id == key.0) {
+                        l.marks.remove(key.1);
+                    }
+                    self.layers.text_sel = None;
+                } else if let Some(m) = self.text_mark_mut(key) {
+                    (m.text, m.color, m.width) = (text, e.color, e.width);
+                }
+            }
+            None if empty => {}
+            None => {
+                self.layers.checkpoint();
+                let Some(id) = self.resolve_target(e.slot, e.target) else { return };
+                let Some(l) = self.layers.list.iter_mut().find(|l| l.id == id) else { return };
+                l.marks.push(Mark { tool: Tool::Text, points: vec![e.pos], color: e.color, width: e.width, text });
+                self.layers.text_sel = Some((id, l.marks.len() - 1));
+                self.layers.active = Some(id);
+            }
+        }
+    }
+
+    /// The box a comment is typed in, where it will be on the video.
+    pub(super) fn text_editor(&mut self, ctx: &egui::Context) {
+        if self.layers.text_edit.is_none() {
+            return;
+        }
+        if !self.layers.open || self.layers.tool != Tool::Text {
+            self.commit_text();
+            return;
+        }
+        let rect = self.layers.text_edit.as_ref().and_then(|e| self.layers.video_rects[e.slot]);
+        let Some(rect) = rect else {
+            self.commit_text();
+            return;
+        };
+        let (mut commit, mut cancel) = (false, false);
+        let palette = self.layers.palette_rect;
+        let e = self.layers.text_edit.as_mut().unwrap();
+        let font = e.width * rect.height();
+        let pad = vec2(font * TEXT_PAD[0], font * TEXT_PAD[1]);
+        let pos = rect.min + vec2(e.pos[0] * rect.width(), e.pos[1] * rect.height());
+        egui::Area::new(Id::unique("text-comment-edit")).fixed_pos(pos).order(egui::Order::Foreground).show(ctx, |ui| {
+            // Enter finishes, Shift+Enter starts a new line.
+            if ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift) {
+                ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+                commit = true;
+            }
+            cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
+            // As wide as the text and a bit for the caret: no wrapping, lines end where typed.
+            let margin = Margin::symmetric(pad.x.round().clamp(0.0, 120.0) as i8, pad.y.round().clamp(0.0, 120.0) as i8);
+            let text_w = ui.painter().layout_no_wrap(e.text.clone(), regular(font), TEXT).size().x;
+            let width = text_w + font * 0.8 + margin.sum().x;
+            ui.set_max_width(width);
+            let color = color32(e.color);
+            let mut layouter = |ui: &Ui, text: &dyn egui::TextBuffer, _wrap: f32| {
+                ui.painter().layout_job(egui::text::LayoutJob::simple(text.as_str().to_owned(), regular(font), color, f32::INFINITY))
+            };
+            let bg = ui.painter().add(Shape::Noop);
+            let resp = ui.add(
+                egui::TextEdit::multiline(&mut e.text)
+                    .font(regular(font))
+                    .text_color(color)
+                    .frame(Frame::new())
+                    .margin(margin)
+                    .desired_rows(1)
+                    .desired_width(width)
+                    .layouter(&mut layouter),
+            );
+            ui.painter().set(bg, Shape::rect_filled(resp.rect, font * TEXT_RADIUS, Color32::from_black_alpha(TEXT_BG_ALPHA)));
+            ui.painter().rect_stroke(resp.rect.expand(2.0), font * TEXT_RADIUS + 2.0, Stroke::new(1.0, Color32::from_white_alpha(170)), egui::StrokeKind::Outside);
+            if e.focus {
+                resp.request_focus();
+                e.focus = false;
+            } else if resp.lost_focus() {
+                // Picking a colour or a size keeps typing.
+                let on_tools = ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| palette.contains(p));
+                if on_tools {
+                    e.focus = true;
+                } else {
+                    commit = true;
+                }
+            }
+        });
+        if cancel {
+            self.layers.text_edit = None;
+        } else if commit {
+            self.commit_text();
+        }
+    }
+
+    /// The colour or size picked: also for the comment being typed or the one last placed.
+    fn restyle_text(&mut self, color: Option<[u8; 4]>, size: Option<usize>) {
+        if self.layers.tool != Tool::Text {
+            return;
+        }
+        let width = size.map(|i| TEXT_SIZES[i] / 1080.0);
+        if let Some(e) = &mut self.layers.text_edit {
+            e.color = color.unwrap_or(e.color);
+            e.width = width.unwrap_or(e.width);
+            e.focus = true;
+            return;
+        }
+        let Some(key) = self.layers.text_sel else { return };
+        if self.text_mark_mut(key).is_none() {
+            return;
+        }
+        self.layers.checkpoint();
+        if let Some(m) = self.text_mark_mut(key) {
+            m.color = color.unwrap_or(m.color);
+            m.width = width.unwrap_or(m.width);
+        }
+    }
+
     /// Removes the marks under `p` on the layers of video `slot` shown at `frame`.
-    fn erase_at(&mut self, slot: usize, frame: i64, rect: Rect, p: Pos2) {
+    fn erase_at(&mut self, painter: &Painter, slot: usize, frame: i64, rect: Rect, p: Pos2) {
         let local = [p.x - rect.left(), p.y - rect.top()];
         let size = [rect.width(), rect.height()];
-        let hit = |m: &Mark| m.hit(size, local, 4.0);
+        let hit = |m: &Mark| if m.tool == Tool::Text { text_box(painter, rect, m).0.expand(4.0).contains(p) } else { m.hit(size, local, 4.0) };
         let any = self.layers.list.iter().filter(|l| l.slot == slot && l.shown_at(frame)).any(|l| l.marks.iter().any(hit));
         if !any {
             return;
@@ -409,6 +691,7 @@ impl App {
             });
         let r = area.response.rect;
         self.layers.palette_size = r.size();
+        self.layers.palette_rect = r;
         if area.response.dragged() || area.response.drag_stopped() {
             self.layers.palette_offset = clamp(r.right_top()) - view.right_top();
         }
@@ -417,7 +700,7 @@ impl App {
     fn palette_contents(&mut self, ui: &mut Ui) {
         let tr = self.tr();
         ui.spacing_mut().item_spacing = vec2(2.0, 6.0);
-        let width = 6.0 * 34.0 + 5.0 * 2.0;
+        let width = 7.0 * 34.0 + 6.0 * 2.0;
         // Grip, undo / redo, close.
         ui.horizontal(|ui| {
             ui.set_width(width);
@@ -455,6 +738,7 @@ impl App {
                 (Tool::Arrow, Icon::Arrow, tr.tool_arrow),
                 (Tool::Rect, Icon::Rect, tr.tool_rect),
                 (Tool::Ellipse, Icon::Ellipse, tr.tool_ellipse),
+                (Tool::Text, Icon::Text, tr.tool_text),
                 (Tool::Eraser, Icon::Eraser, tr.tool_eraser),
             ] {
                 if widgets::icon_toggle(ui, icon, 34.0, self.layers.tool == tool, tip).clicked() {
@@ -476,12 +760,14 @@ impl App {
                 p.circle_stroke(r.center(), 8.0, Stroke::new(1.0, Color32::from_white_alpha(40)));
                 if resp.on_hover_text(tr.color).on_hover_cursor(CursorIcon::PointingHand).clicked() {
                     self.layers.color = c;
+                    self.restyle_text(Some(c), None);
                 }
             }
             ui.add_space(2.0);
             let mut c = color32(self.layers.color);
             if ui.color_edit_button_srgba(&mut c).on_hover_text(tr.custom_color).changed() {
                 self.layers.color = c.to_srgba_unmultiplied();
+                self.restyle_text(Some(self.layers.color), None);
             }
         });
         ui.horizontal(|ui| {
@@ -495,9 +781,15 @@ impl App {
                 } else if resp.hovered() {
                     p.rect_filled(r, 6.0, FIELD_HOVER);
                 }
-                p.circle_filled(r.center(), (px * 0.3).clamp(1.5, 9.0), if on { TEXT } else { TEXT_DIM });
+                let fg = if on { TEXT } else { TEXT_DIM };
+                if self.layers.tool == Tool::Text {
+                    p.text(r.center(), egui::Align2::CENTER_CENTER, "A", regular(9.0 + i as f32 * 2.6), fg);
+                } else {
+                    p.circle_filled(r.center(), (px * 0.3).clamp(1.5, 9.0), fg);
+                }
                 if resp.on_hover_text(tr.thickness).on_hover_cursor(CursorIcon::PointingHand).clicked() {
                     self.layers.size = i;
+                    self.restyle_text(None, Some(i));
                 }
             }
         });
@@ -526,12 +818,14 @@ impl App {
     /// The layers under the timeline: a thin row per layer with its frames on the timeline's
     /// time scale. The handles at the range ends drag; double-click one to type a frame.
     pub(super) fn layer_list(&mut self, ui: &mut Ui, track: Rect) {
-        if (!self.layers.open && self.layers.list.is_empty()) || !self.any_ready() {
+        // The single mode lists the layers of its video only.
+        let ids: Vec<u64> = self.layers.list.iter().filter(|l| self.in_use(l.slot)).map(|l| l.id).collect();
+        if (!self.layers.open && ids.is_empty()) || !self.any_ready() {
             return;
         }
         let tr = self.tr();
         let span = (track.left(), track.right());
-        let n = self.layers.list.len();
+        let n = ids.len();
         let full = (n as f32 * ROW_H).max(ROW_H);
         let max = (ui.ctx().content_rect().height() * 0.4).max(ROW_H * 2.0);
         let wanted = if self.layers.list_height > 0.0 { self.layers.list_height } else { DEFAULT_ROWS * ROW_H };
@@ -589,7 +883,7 @@ impl App {
         }
         widgets::paint_icon(ui.painter(), plus.center(), 6.0, Icon::Plus, if resp.hovered() { TEXT } else { TEXT_DIM });
         let resp = resp.on_hover_text(tr.add_layer).on_hover_cursor(CursorIcon::PointingHand);
-        let ready: Vec<usize> = (0..2).filter(|&i| self.slots[i].ready()).collect();
+        let ready: Vec<usize> = (0..2).filter(|&i| self.in_use(i) && self.slots[i].ready()).collect();
         if ready.len() == 1 {
             if resp.clicked() {
                 self.add_layer(ready[0]);
@@ -609,7 +903,7 @@ impl App {
         } else if !self.layers.list_open {
             // Collapsed: where the layers are, at a glance, a lane per video.
             let total = self.total();
-            for l in &self.layers.list {
+            for l in self.layers.list.iter().filter(|l| ids.contains(&l.id)) {
                 let s = &self.slots[l.slot];
                 let (Some(info), true) = (s.info(), total > 0.0) else { continue };
                 let f2t = |f: i64| ((info.frame_time(f) - s.start) / s.speed).clamp(0.0, s.length());
@@ -628,8 +922,9 @@ impl App {
             ui.scope_builder(egui::UiBuilder::new().max_rect(rows), |ui| {
                 egui::ScrollArea::vertical().id_salt("layer-rows").min_scrolled_height(0.0).max_height(height).auto_shrink([false, false]).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
-                    let ids: Vec<u64> = self.layers.list.iter().map(|l| l.id).collect();
-                    for (index, id) in ids.into_iter().enumerate() {
+                    for id in ids {
+                        // Numbered as in the whole list, in every view.
+                        let index = self.layers.list.iter().position(|l| l.id == id).unwrap_or(0);
                         self.layer_row(ui, id, index, span);
                     }
                 });
