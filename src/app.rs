@@ -5,6 +5,7 @@ mod agent;
 mod chrome;
 mod draw;
 mod export_ui;
+mod library;
 mod project_ui;
 
 use std::path::{Path, PathBuf};
@@ -153,6 +154,10 @@ enum After {
     New,
     OpenDialog,
     Open(PathBuf),
+    OpenFolderDialog,
+    OpenFolder(PathBuf),
+    /// Another item of the review folder.
+    Item(u64),
 }
 
 pub struct App {
@@ -179,6 +184,7 @@ pub struct App {
     export: export_ui::ExportState,
     chrome: chrome::Chrome,
     agent: agent::AgentState,
+    library: library::LibraryState,
     updater: crate::update::Updater,
     /// Start the new version once the window closes.
     restart: bool,
@@ -227,6 +233,7 @@ impl App {
             export: Default::default(),
             chrome: Default::default(),
             agent: Default::default(),
+            library: Default::default(),
             updater: Default::default(),
             restart: false,
             help_open: false,
@@ -250,8 +257,12 @@ impl App {
         app.layers.list_height = app.settings.layer_list_height;
         app.project.saved = Some(app.snapshot());
         let ctx = cc.egui_ctx.clone();
-        if let Some(p) = files.iter().find(|p| is_project(p)) {
+        if let Some(d) = files.iter().find(|p| p.is_dir()) {
+            app.open_folder(d.clone(), &ctx);
+        } else if let Some(p) = files.iter().find(|p| is_project(p)) {
             app.open_project(p.clone(), &ctx);
+        } else if files.is_empty() && !app.settings.no_restore {
+            app.restore_session(scripted, &ctx);
         } else {
             for (i, path) in files.into_iter().take(2).enumerate() {
                 app.load(i, MediaSource::File(path), &ctx);
@@ -334,9 +345,12 @@ impl App {
     }
 
     fn handle_drops(&mut self, ctx: &egui::Context) {
-        let files: Vec<PathBuf> = ctx.input(|i| {
-            i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| p.is_file()).collect()
-        });
+        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
+        if let Some(d) = dropped.iter().find(|p| p.is_dir()) {
+            self.request(After::OpenFolder(d.clone()), ctx);
+            return;
+        }
+        let files: Vec<PathBuf> = dropped.into_iter().filter(|p| p.is_file()).collect();
         if let Some(p) = files.iter().find(|p| is_project(p)) {
             self.request(After::Open(p.clone()), ctx);
             return;
@@ -427,8 +441,16 @@ impl App {
         let mut after: Option<After> = None;
         let (mut save, mut save_as, mut export, mut undo, mut redo, mut draw) = (false, false, false, false, false, false);
         let mut tool = None;
+        let (mut step_item, mut done_next, mut panel) = (0, false, false);
+        let folder = self.library.ws.is_some();
         ctx.input_mut(|i| {
             // Combinations with Ctrl first: plain keys also match them.
+            if i.consume_key(cmd_shift, Key::O) {
+                after = Some(After::OpenFolderDialog);
+            }
+            if folder && i.consume_key(cmd, Key::Enter) {
+                done_next = true;
+            }
             if i.consume_key(cmd_shift, Key::S) {
                 save_as = true;
             }
@@ -498,6 +520,15 @@ impl App {
             if i.consume_key(none, Key::D) {
                 draw = true;
             }
+            if i.consume_key(none, Key::B) {
+                panel = true;
+            }
+            if folder && i.consume_key(none, Key::PageUp) {
+                step_item = -1;
+            }
+            if folder && i.consume_key(none, Key::PageDown) {
+                step_item = 1;
+            }
             for (key, t) in [
                 (Key::P, crate::layers::Tool::Pen),
                 (Key::A, crate::layers::Tool::Arrow),
@@ -532,6 +563,15 @@ impl App {
         }
         if export {
             self.open_export();
+        }
+        if panel {
+            self.library.panel = !self.library.panel;
+        }
+        if step_item != 0 {
+            self.step_item(step_item, ctx);
+        }
+        if done_next {
+            self.done_next(ctx);
         }
         if let Some(a) = after {
             self.request(a, ctx);
@@ -644,32 +684,45 @@ impl App {
         self.project.saved = Some(self.snapshot());
     }
 
+    /// Opens a project file, leaving a review folder that is open.
     fn open_project(&mut self, path: PathBuf, ctx: &egui::Context) {
+        self.close_folder();
+        self.open_project_file(path, true, ctx);
+    }
+
+    /// Shows the videos, view and comments of `d`, after clearing what was there.
+    fn apply_project(&mut self, d: crate::project::ProjectData, sources: [Option<MediaSource>; 2], ctx: &egui::Context) {
+        self.new_project();
+        self.mode = d.mode;
+        self.single = d.single.min(1);
+        self.opacity = d.opacity.clamp(0.0, 1.0);
+        self.looping = d.looping;
+        for (i, (data, source)) in d.slots.into_iter().zip(sources).enumerate() {
+            let (Some(data), Some(source)) = (data, source) else { continue };
+            let slot = &mut self.slots[i];
+            slot.start = data.start.max(0.0);
+            slot.end = data.end.unwrap_or(f64::INFINITY);
+            slot.speed = if data.speed > 0.0 { data.speed.clamp(0.05, 8.0) } else { 1.0 };
+            slot.keep_trim = true;
+            slot.open(source, ctx);
+            // A missing video keeps the name it had.
+            slot.name = data.name;
+        }
+        self.layers.list = d.layers.into_iter().filter(|l| l.slot < 2).collect();
+        self.layers.next_id = self.layers.list.iter().map(|l| l.id).max().unwrap_or(0) + 1;
+        self.project.embedded = self.slots.iter().any(|s| matches!(s.source, Some(MediaSource::Region { .. })));
+    }
+
+    /// Opens a project file; `recent` puts it on the recent list.
+    fn open_project_file(&mut self, path: PathBuf, recent: bool, ctx: &egui::Context) {
         let tr = self.tr();
         match crate::project::load(&path) {
             Ok(loaded) => {
-                self.new_project();
-                let d = loaded.data;
-                self.mode = d.mode;
-                self.single = d.single.min(1);
-                self.opacity = d.opacity.clamp(0.0, 1.0);
-                self.looping = d.looping;
-                for (i, (data, source)) in d.slots.into_iter().zip(loaded.sources).enumerate() {
-                    let (Some(data), Some(source)) = (data, source) else { continue };
-                    let slot = &mut self.slots[i];
-                    slot.start = data.start.max(0.0);
-                    slot.end = data.end.unwrap_or(f64::INFINITY);
-                    slot.speed = if data.speed > 0.0 { data.speed.clamp(0.05, 8.0) } else { 1.0 };
-                    slot.keep_trim = true;
-                    slot.open(source, ctx);
-                    // A missing video keeps the name it had.
-                    slot.name = data.name;
-                }
-                self.layers.list = d.layers.into_iter().filter(|l| l.slot < 2).collect();
-                self.layers.next_id = self.layers.list.iter().map(|l| l.id).max().unwrap_or(0) + 1;
-                self.project.embedded = self.slots.iter().any(|s| matches!(s.source, Some(MediaSource::Region { .. })));
+                self.apply_project(loaded.data, loaded.sources, ctx);
                 let abs = std::path::absolute(&path).unwrap_or(path);
-                self.settings.add_recent(&abs);
+                if recent {
+                    self.settings.add_recent(&abs);
+                }
                 self.project.path = Some(abs);
                 self.project.saved = Some(self.snapshot());
             }
@@ -707,6 +760,7 @@ impl eframe::App for App {
         self.handle_drops(ctx);
         self.shortcuts(ctx);
         self.poll_jobs(ctx);
+        self.autosave(ctx);
         self.api_sync(ctx);
         self.tick(ctx);
         self.update_title(ctx);
@@ -719,6 +773,7 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // Stop serving agents before the new version starts and takes the port.
         dlog!("exit: restart {}", self.restart);
+        self.save_all_now();
         self.agent.api = None;
         if self.restart {
             crate::update::restart(self.restart_args());
@@ -734,6 +789,15 @@ impl eframe::App for App {
             .show_separator_line(false)
             .frame(Frame::new().fill(PANEL))
             .show(ui, |ui| self.title_bar(ui));
+        if self.library.panel {
+            egui::Panel::left("library")
+                .resizable(true)
+                .default_size(300.0)
+                .size_range(240.0..=520.0)
+                .show_separator_line(true)
+                .frame(Self::library_frame())
+                .show(ui, |ui| self.library_panel(ui));
+        }
         egui::Panel::bottom("slots")
             .resizable(false)
             .show_separator_line(false)
@@ -800,6 +864,11 @@ impl App {
             ui.label(RichText::new("DuoPlayer").font(semibold(15.0)).color(TEXT));
         }
         ui.add_space(6.0);
+        let on = self.library.panel;
+        if widgets::icon_toggle(ui, Icon::Library, 32.0, on, tr.projects_tip).clicked() {
+            self.library.panel = !on;
+        }
+        ui.add_space(4.0);
         self.project_button(ui);
         ui.add_space(14.0);
 
@@ -877,7 +946,7 @@ impl App {
     fn settings_button(&mut self, ui: &mut Ui) {
         let tr = self.tr();
         let resp = widgets::icon_button(ui, Icon::Gear, 32.0, tr.settings);
-        egui::Popup::menu(&resp).width(220.0).show(|ui| {
+        egui::Popup::menu(&resp).width(330.0).show(|ui| {
             ui.label(RichText::new(tr.language).font(semibold(13.0)).color(TEXT_DIM));
             ui.add_space(2.0);
             for lang in Lang::ALL {
@@ -887,6 +956,15 @@ impl App {
                     self.settings.save();
                     ui.close();
                 }
+            }
+            ui.separator();
+            if widgets::menu_item(ui, None, tr.autosave_setting, "", !self.settings.no_autosave).clicked() {
+                self.settings.no_autosave = !self.settings.no_autosave;
+                self.settings.save();
+            }
+            if widgets::menu_item(ui, None, tr.restore_setting, "", !self.settings.no_restore).clicked() {
+                self.settings.no_restore = !self.settings.no_restore;
+                self.settings.save();
             }
         });
     }

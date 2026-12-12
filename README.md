@@ -25,6 +25,8 @@ DuoPlayer checks for new versions at startup. When there is one, an **Update** b
 - **Projects (`.duo`)**: a project keeps both videos, their trim and speed, the view and the layers. You can save it in two ways:
   - with links to the video files, which gives a tiny file;
   - with the videos embedded, which gives one portable file. The videos play straight from it.
+- **Review folders**: open a folder of clips — dropped there by an AI agent or sent by a colleague — and go through them one by one. See [Reviewing a folder of clips](#reviewing-a-folder-of-clips).
+- **Autosave**: review folders and projects save themselves as you work, and the app reopens what you had open when it starts again.
 - **Export** to MP4 (H.264): exports the side-by-side or overlay result with trim, speed and layers applied. It can use the original or a smaller size and a frame rate of your choice.
 - **AI agents**: an agent such as Claude Code or Codex reads your comments with their frames and screenshots, replies with its own comments, and reloads the video after it renders a new version. See [Working with an AI agent](#working-with-an-ai-agent).
 - **Updates** from GitHub releases, from inside the app.
@@ -47,12 +49,34 @@ DuoPlayer checks for new versions at startup. When there is one, an **Update** b
 | Ctrl + Z / Ctrl + Y | undo / redo drawing |
 | Ctrl + N / O / S | new / open / save project |
 | Ctrl + Shift + S | save project as |
+| Ctrl + Shift + O | open a folder to review |
+| B | projects panel |
+| PgUp / PgDn | previous / next clip of the folder |
+| Ctrl + Enter | mark the clip as reviewed and open the next one |
 | Ctrl + E | export video |
 
 Opening files:
 - Drop video files into the window: one file goes to a free slot, two files fill A and B.
-- Drop a `.duo` file to open a project.
-- You can also pass videos or a project on the command line.
+- Drop a `.duo` file to open a project, or a folder to review its clips.
+- You can also pass videos, a project or a folder on the command line.
+
+## Reviewing a folder of clips
+
+When an agent renders a batch of variants, or a colleague sends a pile of shots, open the folder with **Open folder to review…** in the project menu or the projects panel (B), or drop it into the window.
+
+- The panel on the left lists the folder's videos and `.duo` projects (subfolders too, three levels deep) with a frame of each, its length and how many comments it has. Files added to the folder later appear by themselves.
+- Click a clip to open it. Comment it as usual: everything you do — comments, trim, speed, view — is kept per clip.
+- **Done — next clip** (Ctrl + Enter) marks the clip as reviewed and opens the next one still to review. PgUp / PgDn move through the list. The filters show all clips, the ones still to review, or the reviewed ones; right-click a clip to change its mark, show it in Explorer or take it off the list.
+- An agent can add clips of two videos to compare (before / after) with `duo add`.
+
+Everything is saved in the folder as you go, in `duoplayer-review.json`, so whoever made the clips can read your comments there or through `duo`. A `.duo` project in the folder keeps its own state in its own file.
+
+### Autosave
+
+- Review folders are saved as they change.
+- A project with a file (`.duo`) is saved a moment after each change when that is quick: its videos are linked, or all already inside the file. Saving a project that has to copy videos stays manual. Turn this off in Settings (**Save projects automatically**).
+- On start without files, DuoPlayer reopens the folder or project you had open, or the unsaved videos and comments (Settings → **Reopen the last project at startup**).
+- A video on screen that is rendered again over the same file is reloaded once it stops changing; the comments stay.
 
 ## Working with an AI agent
 
@@ -61,7 +85,9 @@ DuoPlayer is meant for polishing animations together with an AI agent: you watch
 1. Open the rendered animation in DuoPlayer and comment it: draw on the frames, add text comments (T), each on the range of frames it is about.
 2. In Help, press **Copy instructions for the agent** and paste them into the chat with your agent. They tell it where `duo.exe` is and how to use it.
 3. When your comments are ready, press **Send to agent** in the layer list. The agent, waiting with `duo wait --sent`, gets them.
-4. The agent renders a new version over the same file and runs `duo reload`. DuoPlayer reopens the video, keeping your comments; the agent can answer with comments of its own, drawn in cyan.
+4. The agent renders a new version over the same file and runs `duo reload` (DuoPlayer also notices the new file by itself within a few seconds). DuoPlayer reopens the video, keeping your comments; the agent can answer with comments of its own, drawn in cyan.
+
+With many clips, the agent renders them into one folder and you review it (see [Reviewing a folder of clips](#reviewing-a-folder-of-clips)): `duo open FOLDER` opens it for you, `duo items` shows what you have reviewed, and `duo comments --all` / `duo shots --all` collect your comments on every clip.
 
 DuoPlayer keeps the video files open for reading only and lets other programs write them, so the animation can be rendered over the file while it is open.
 
@@ -81,6 +107,11 @@ Run `duo help` for the full list. Everything prints JSON.
 | `duo delete ID` | removes a comment |
 | `duo open FILE [FILE]` / `duo reload` | opens videos or a project / reopens the videos from disk |
 | `duo seek --video A --frame N`, `duo play`, `duo pause` | moves the playhead, plays |
+| `duo open FOLDER` | opens a folder of clips to review |
+| `duo items [--text]` | the folder's clips: id, name, status (`new`, `seen`, `done`), comment count, videos |
+| `duo add A.mp4 [B.mp4] [--name N] [--open]` | adds a clip of one or two videos (A and B) to the folder |
+| `duo item ID [--status new\|seen\|done]` | opens that clip for the person, or sets its status |
+| `--item ID`, `--all` | `comments`, `shots`, `shot`, `comment` and `delete` work on another clip; `comments` and `shots` on all of them (`shots --all`: a subfolder per clip) |
 
 Coordinates are fractions of the video frame, `[0,0]` at the top left and `[1,1]` at the bottom right; comments also give them in pixels of the video (`points_px`). Frame numbers count from 0.
 
@@ -130,6 +161,7 @@ Debug builds have a few switches for trying things by hand:
 | Variable | Effect |
 | --- | --- |
 | `DUO_API_FILE` | where the app writes, and `duo` reads, the API port and token (instead of `%APPDATA%`) |
+| `DUO_SESSION_FILE` | where the app keeps what to reopen at the next start (instead of `%APPDATA%\DuoPlayer\session.json`); scripted runs only touch the session when it is set |
 | `DUO_FAKE_VERSION` | pretend to be this version, to be offered an update |
 | `DUO_UPDATE_RELEASE` | read the release from this JSON file; its assets may be `file:///` paths |
 
@@ -152,6 +184,8 @@ A `.duo` file is one of two things:
   - the video files, each at the 4096-aligned offset recorded in the JSON.
 
   When only the description changes, saving rewrites the header in place.
+
+A review folder's `duoplayer-review.json` lists its clips: `{"app": "DuoPlayer review", "version": 1, "current": ID, "items": [...]}`. Each item has an `id`, a `name`, a `status` (`new`, `seen` or `done`), and either `project` (a `.duo` file, relative to the folder) or `data`: the same JSON as a linked project, with the videos, trims, view and layers.
 
 ## License
 
@@ -177,6 +211,8 @@ DuoPlayer — плеер для Windows, который показывает д�
 - проекты `.duo` — со ссылками на видео или со встроенными видео;
 - экспорт результата в MP4;
 - работа вместе с ИИ-агентом: агент через `duo.exe` забирает ваши комментарии с привязкой к кадрам и скриншотами, отвечает своими комментариями и перезагружает видео, когда отрендерит новую версию (Справка → «Скопировать инструкцию для агента», в списке слоёв — «Отправить агенту»);
+- папки на просмотр: откройте папку с роликами от ИИ-агента или коллеги — слева появится список с превью, отметками «просмотрено» и кнопкой «Готово — следующий» (Ctrl+Enter); новые файлы в папке появляются сами, всё сохраняется в папке (`duoplayer-review.json`), агент забирает комментарии по всем роликам через `duo comments --all`;
+- автосохранение: папки и проекты сохраняются сами, при запуске открывается то, что было открыто; перерендеренное видео подхватывается само;
 - обновление из релизов GitHub прямо из приложения.
 
 Установка не нужна: скачайте `DuoPlayer.exe` (и `duo.exe` для агентов) со [страницы релизов](https://github.com/WhiteWh/DuoPlayer/releases/latest). Язык интерфейса меняется в настройках. Лицензия — GNU GPL v3 или новее.

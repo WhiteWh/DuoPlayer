@@ -19,6 +19,7 @@ pub const TEXT: Color32 = Color32::from_rgb(0xE9, 0xEB, 0xF0);
 pub const TEXT_DIM: Color32 = Color32::from_rgb(0x95, 0x9C, 0xAB);
 pub const TEXT_FAINT: Color32 = Color32::from_rgb(0x62, 0x69, 0x78);
 pub const DANGER: Color32 = Color32::from_rgb(0xFF, 0x6B, 0x6B);
+pub const SUCCESS: Color32 = Color32::from_rgb(0x4C, 0xD0, 0x7D);
 
 /// Neutral accent for toggles that are on (not tied to a slot).
 pub const ACCENT: Color32 = Color32::from_rgb(0x7C, 0xA8, 0xFF);

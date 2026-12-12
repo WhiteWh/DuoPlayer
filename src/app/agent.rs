@@ -9,7 +9,8 @@ use serde_json::{Value, json};
 
 use super::{After, App, is_project};
 use crate::theme::SLOT_NAMES;
-use crate::api::{Command, NewComment, NewMark};
+use crate::api::{Command, NewComment, NewMark, SharedFolder, SharedItem, comments_json, source_json};
+use crate::workspace::Status;
 use crate::decoder::MediaSource;
 use crate::export::Input;
 use crate::layers::{Layer, Mark, Tool};
@@ -24,6 +25,8 @@ const REFRESH: Duration = Duration::from_millis(100);
 pub struct Seen {
     layers: Vec<Layer>,
     videos: [(Option<MediaSource>, bool, u64); 2],
+    /// The review folder: which clip is on screen, and each one's status and comments.
+    items: Option<(Option<u64>, Vec<(u64, Status, usize, bool)>)>,
 }
 
 #[derive(Default)]
@@ -35,14 +38,6 @@ pub struct AgentState {
     pub sent_at: Option<Instant>,
 }
 
-fn round(v: f32) -> f64 {
-    (v as f64 * 10000.0).round() / 10000.0
-}
-
-fn hex(c: [u8; 4]) -> String {
-    if c[3] == 255 { format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2]) } else { format!("#{:02x}{:02x}{:02x}{:02x}", c[0], c[1], c[2], c[3]) }
-}
-
 fn parse_color(s: &str) -> Option<[u8; 4]> {
     let s = s.trim().trim_start_matches('#');
     let b = |i: usize| u8::from_str_radix(s.get(i..i + 2)?, 16).ok();
@@ -50,18 +45,6 @@ fn parse_color(s: &str) -> Option<[u8; 4]> {
         6 => Some([b(0)?, b(2)?, b(4)?, 255]),
         8 => Some([b(0)?, b(2)?, b(4)?, b(6)?]),
         _ => None,
-    }
-}
-
-fn tool_name(t: Tool) -> &'static str {
-    match t {
-        Tool::Pen => "pen",
-        Tool::Line => "line",
-        Tool::Arrow => "arrow",
-        Tool::Rect => "rect",
-        Tool::Ellipse => "ellipse",
-        Tool::Text => "text",
-        Tool::Eraser => "eraser",
     }
 }
 
@@ -91,6 +74,7 @@ impl App {
                 let s = &self.slots[i];
                 (s.source.clone(), s.ready(), s.duration().to_bits())
             }),
+            items: self.library.ws.as_ref().map(|w| (w.current, w.items.iter().map(|i| (i.id, i.status, i.comments(), i.hidden)).collect())),
         };
         let changed = self.agent.seen.as_ref() != Some(&seen);
         let due = self.agent.published.is_none_or(|t| t.elapsed() >= REFRESH);
@@ -112,9 +96,32 @@ impl App {
                 })
             })
         }).unwrap_or_default();
+        let folder = changed.then(|| {
+            self.library.ws.as_ref().map(|w| SharedFolder {
+                path: w.folder.clone(),
+                current: w.current,
+                items: w
+                    .shown()
+                    .map(|i| SharedItem {
+                        id: i.id,
+                        name: i.name.clone(),
+                        status: i.status,
+                        added_by: i.added_by.clone(),
+                        project: w.project_path(i),
+                        data: i.data.clone(),
+                        sources: w.sources(i),
+                    })
+                    .collect(),
+            })
+        });
+        let layer_n = self.tr().layer_n;
         let api = self.agent.api.as_ref().unwrap();
         api.with(|s| {
             s.state = state;
+            s.layer_n = layer_n;
+            if let Some(f) = folder {
+                s.folder = f;
+            }
             if changed {
                 s.inputs = inputs;
                 s.revision += 1;
@@ -138,10 +145,6 @@ impl App {
         self.agent.api.as_ref().is_some_and(|a| a.agent_active())
     }
 
-    fn layer_name(&self, index: usize, l: &Layer) -> String {
-        if l.name.is_empty() { crate::i18n::fill(self.tr().layer_n, &[&(index + 1)]) } else { l.name.clone() }
-    }
-
     /// Status, videos and comments, as agents read them.
     fn api_state(&self) -> Value {
         let videos: Vec<Value> = (0..2)
@@ -149,14 +152,8 @@ impl App {
                 let s = &self.slots[i];
                 let mut v = json!({ "id": SLOT_NAMES[i], "open": s.source.is_some(), "shown": self.in_use(i) && s.source.is_some() });
                 let o = v.as_object_mut().unwrap();
-                match &s.source {
-                    Some(MediaSource::File(p)) => {
-                        o.insert("path".into(), p.display().to_string().into());
-                    }
-                    Some(MediaSource::Region { file, .. }) => {
-                        o.insert("embedded_in".into(), file.display().to_string().into());
-                    }
-                    None => {}
+                if let Some(src) = &s.source {
+                    source_json(o, src);
                 }
                 if s.source.is_some() {
                     o.insert("name".into(), s.name.clone().into());
@@ -178,53 +175,9 @@ impl App {
                 v
             })
             .collect();
-        let comments: Vec<Value> = self
-            .layers
-            .list
-            .iter()
-            .enumerate()
-            .map(|(index, l)| {
-                let info = self.slots[l.slot].info();
-                let (w, h) = info.map_or((0.0, 0.0), |i| (i.width as f32, i.height as f32));
-                let marks: Vec<Value> = l
-                    .marks
-                    .iter()
-                    .map(|m| {
-                        let mut v = json!({
-                            "type": tool_name(m.tool),
-                            "color": hex(m.color),
-                            "points": m.points.iter().map(|p| [round(p[0]), round(p[1])]).collect::<Vec<_>>(),
-                        });
-                        let o = v.as_object_mut().unwrap();
-                        if info.is_some() {
-                            o.insert("points_px".into(), m.points.iter().map(|p| [(p[0] * w).round(), (p[1] * h).round()]).collect::<Vec<_>>().into());
-                        }
-                        if m.tool == Tool::Text {
-                            o.insert("text".into(), m.text.clone().into());
-                            o.insert("size".into(), round(m.width).into());
-                        } else {
-                            o.insert("width".into(), round(m.width).into());
-                        }
-                        v
-                    })
-                    .collect();
-                let text: Vec<&str> = l.marks.iter().filter(|m| m.tool == Tool::Text).map(|m| m.text.as_str()).collect();
-                let mut v = json!({
-                    "id": l.id,
-                    "video": SLOT_NAMES[l.slot],
-                    "name": self.layer_name(index, l),
-                    "author": if l.author.is_empty() { "user" } else { l.author.as_str() },
-                    "frames": [l.from, l.to],
-                    "visible": l.visible,
-                    "text": text.join("\n"),
-                    "marks": marks,
-                });
-                if let Some(info) = info {
-                    v["time"] = json!([round(info.frame_time(l.from) as f32), round(info.frame_time(l.to) as f32)]);
-                }
-                v
-            })
-            .collect();
+        let infos = [self.slots[0].info(), self.slots[1].info()];
+        let comments = comments_json(&self.layers.list, infos, self.tr().layer_n);
+        let item = self.current_item().map(|i| json!({ "id": i.id, "name": i.name, "status": i.status.name() }));
         json!({
             "app": "DuoPlayer",
             "version": crate::update::VERSION,
@@ -233,6 +186,8 @@ impl App {
             "playing": self.playing,
             "time": self.t,
             "project": self.project.path.as_ref().map(|p| p.display().to_string()),
+            "folder": self.library.ws.as_ref().map(|w| w.folder.display().to_string()),
+            "item": item,
             "videos": videos,
             "comments": comments,
         })
@@ -278,9 +233,25 @@ impl App {
                 }
             }
             Command::AddComment(c, reply) => {
-                let _ = reply.send(self.add_agent_comment(c));
+                let current = self.library.ws.as_ref().and_then(|w| w.current);
+                let r = match c.item {
+                    Some(id) if Some(id) != current => self.add_item_comment(id, c),
+                    _ => self.add_agent_comment(c),
+                };
+                let _ = reply.send(r);
             }
-            Command::Delete(id, reply) => {
+            Command::Delete { id, item, reply } => {
+                let current = self.library.ws.as_ref().and_then(|w| w.current);
+                if let Some(item) = item.filter(|&i| Some(i) != current) {
+                    let data = self.library.ws.as_mut().and_then(|w| w.get_mut(item)).and_then(|i| i.data.as_mut());
+                    let found = data.is_some_and(|d| {
+                        let n = d.layers.len();
+                        d.layers.retain(|l| l.id != id);
+                        d.layers.len() != n
+                    });
+                    let _ = reply.send(found);
+                    return;
+                }
                 let found = self.layers.list.iter().any(|l| l.id == id);
                 if found {
                     self.layers.checkpoint();
@@ -291,8 +262,58 @@ impl App {
                 }
                 let _ = reply.send(found);
             }
+            Command::OpenFolder(p) => self.request(After::OpenFolder(p), ctx),
+            Command::SelectItem(id, reply) => {
+                let found = self.library.ws.as_ref().is_some_and(|w| w.get(id).is_some());
+                if found {
+                    self.select_item(id, ctx);
+                }
+                let _ = reply.send(found);
+            }
+            Command::SetStatus(id, status, reply) => {
+                let found = self.library.ws.as_ref().is_some_and(|w| w.get(id).is_some());
+                self.set_status(id, status);
+                let _ = reply.send(found);
+            }
+            Command::AddItem { videos, name, author, open, reply } => {
+                let Some(ws) = &mut self.library.ws else {
+                    let _ = reply.send(Err("no review folder is open: POST /v1/open {\"folder\": PATH} first".into()));
+                    return;
+                };
+                let id = ws.add(&videos, name, &author);
+                if open {
+                    self.select_item(id, ctx);
+                }
+                let _ = reply.send(Ok(id));
+            }
         }
         ctx.request_repaint();
+    }
+
+    /// A comment on a clip of the review folder that is not on screen.
+    fn add_item_comment(&mut self, item: u64, mut c: NewComment) -> Result<u64, String> {
+        let slot = match c.video.trim().to_ascii_uppercase().as_str() {
+            "A" => 0,
+            "B" => 1,
+            _ => return Err("video must be A or B".into()),
+        };
+        let Some(ws) = &self.library.ws else { return Err("no review folder is open".into()) };
+        let Some(it) = ws.get(item) else { return Err("no such item".into()) };
+        let Some(data) = &it.data else { return Err("that item is a project file: open it first (POST /v1/items/ID/open)".into()) };
+        if data.slots[slot].is_none() {
+            return Err("that item has no such video".into());
+        }
+        let next_id = data.layers.iter().map(|l| l.id).max().unwrap_or(0) + 1;
+        c.frames = c.frames.or(c.frame.map(|f| [f, f])).or(Some([0, 0]));
+        let (marks, name, author) = self.agent_marks(&c)?;
+        let [mut from, mut to] = c.frames.unwrap();
+        if from > to {
+            std::mem::swap(&mut from, &mut to);
+        }
+        let layer = Layer { id: next_id, slot, name, from: from.max(0), to: to.max(0), visible: true, marks, author };
+        let it = self.library.ws.as_mut().and_then(|w| w.get_mut(item)).unwrap();
+        it.data.as_mut().unwrap().layers.push(layer);
+        Ok(next_id)
     }
 
     fn add_agent_comment(&mut self, c: NewComment) -> Result<u64, String> {
@@ -310,6 +331,16 @@ impl App {
             std::mem::swap(&mut from, &mut to);
         }
         let (from, to) = (from.clamp(0, last), to.clamp(0, last));
+        let (marks, name, author) = self.agent_marks(&c)?;
+        self.layers.checkpoint();
+        let id = self.layers.next_id;
+        self.layers.next_id += 1;
+        self.layers.list.push(Layer { id, slot, name, from, to, visible: true, marks, author });
+        Ok(id)
+    }
+
+    /// The shapes, name and author of a comment an agent adds.
+    fn agent_marks(&self, c: &NewComment) -> Result<(Vec<Mark>, String, String), String> {
         let color = match &c.color {
             Some(s) => parse_color(s).ok_or("color must be #rrggbb")?,
             None => AGENT_COLOR,
@@ -328,12 +359,8 @@ impl App {
         }
         let first_line = c.text.as_deref().and_then(|t| t.lines().next()).unwrap_or("").chars().take(40).collect::<String>();
         let name = c.name.clone().unwrap_or(if first_line.is_empty() { "Agent".into() } else { first_line });
-        self.layers.checkpoint();
-        let id = self.layers.next_id;
-        self.layers.next_id += 1;
         let author = c.author.clone().filter(|a| !a.trim().is_empty()).unwrap_or_else(|| "agent".into());
-        self.layers.list.push(Layer { id, slot, name, from, to, visible: true, marks, author });
-        Ok(id)
+        Ok((marks, name, author))
     }
 
     fn agent_mark(&self, m: &NewMark, color: [u8; 4], size: Option<f32>) -> Result<Mark, String> {
@@ -361,6 +388,9 @@ impl App {
 
     /// What to start the app with again after an update: the project, else the videos.
     pub(super) fn restart_args(&self) -> Vec<std::ffi::OsString> {
+        if let Some(w) = &self.library.ws {
+            return vec![w.folder.clone().into_os_string()];
+        }
         if let Some(p) = &self.project.path {
             return vec![p.clone().into_os_string()];
         }

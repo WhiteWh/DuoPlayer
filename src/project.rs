@@ -153,7 +153,11 @@ fn resolve(project: &Path, s: &SlotData, project_len: u64) -> MediaSource {
             return MediaSource::Region { file: project.to_path_buf(), offset: b.offset, length: b.length, name: s.name.clone() };
         }
     }
-    let dir = project.parent().unwrap_or(Path::new("."));
+    resolve_in(project.parent().unwrap_or(Path::new(".")), s)
+}
+
+/// Where a linked video is: at its path, at its path relative to `dir`, or under its name there.
+pub fn resolve_in(dir: &Path, s: &SlotData) -> MediaSource {
     let candidates = [
         s.path.as_ref().map(PathBuf::from),
         s.relative.as_ref().map(|r| dir.join(r)),
@@ -168,7 +172,7 @@ fn resolve(project: &Path, s: &SlotData, project_len: u64) -> MediaSource {
 }
 
 /// Removes `.` and `..` from a path without touching the disk.
-fn normalize(p: &Path) -> PathBuf {
+pub fn normalize(p: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for c in p.components() {
         match c {
@@ -182,8 +186,22 @@ fn normalize(p: &Path) -> PathBuf {
     out
 }
 
+/// A linked video for a project or review folder in `dir`.
+pub fn linked_slot(path: &Path, dir: &Path) -> SlotData {
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    SlotData {
+        name: abs.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+        path: Some(abs.display().to_string()),
+        relative: relative_to(&abs, dir).map(|r| r.display().to_string()),
+        embedded: None,
+        start: 0.0,
+        end: None,
+        speed: 1.0,
+    }
+}
+
 /// `path` relative to the folder `base`, if both are on the same drive.
-fn relative_to(path: &Path, base: &Path) -> Option<PathBuf> {
+pub fn relative_to(path: &Path, base: &Path) -> Option<PathBuf> {
     let (path, base) = (normalize(path), normalize(base));
     let (p, b): (Vec<_>, Vec<_>) = (path.components().collect(), base.components().collect());
     let same_root = |x: &Component, y: &Component| x.as_os_str().eq_ignore_ascii_case(y.as_os_str());

@@ -30,6 +30,18 @@ READ
   shot --video A|B --frame N [--layers all|none] [--height H] [--out FILE]
                                  one frame as PNG (default FILE: shot.png)
 
+REVIEW FOLDERS (a folder of clips the person goes through and comments one by one)
+  open FOLDER                    opens a folder to review: its videos and .duo projects are the
+                                 items; files you add to it later show up by themselves
+  items [--text]                 the clips: id, name, status (new, seen, done), comments
+  add VIDEO [VIDEO] [--name N] [--author NAME] [--open]
+                                 adds a clip of one or two videos (A, B: e.g. before / after)
+  item ID [--status new|seen|done]
+                                 shows that clip to the person, or sets its status
+  --item ID                      comments, shots, shot, comment and delete work on that clip
+                                 instead of the one on screen; comments and shots take --all
+                                 for every clip (shots: a subfolder per clip)
+
 WAIT FOR THE USER
   wait --sent [--timeout S]      until the user presses "Send to agent" in DuoPlayer
   wait [--since REV] [--timeout S]
@@ -216,13 +228,80 @@ fn main() {
         }
         "comments" => {
             let text = args.flag("--text");
+            let item = item_arg(&mut args);
             args.done();
-            let v = conn.json("GET", "/v1/comments", None);
-            if text { print_text(&v) } else { print(&v) }
+            let v = conn.json("GET", &comments_path(&item), None);
+            match (text, v["items"].as_array()) {
+                (true, Some(items)) => {
+                    for (i, it) in items.iter().enumerate() {
+                        if i > 0 {
+                            println!();
+                        }
+                        print_text(it);
+                    }
+                }
+                (true, None) => print_text(&v),
+                _ => print(&v),
+            }
+        }
+        "items" => {
+            let text = args.flag("--text");
+            args.done();
+            let v = conn.json("GET", "/v1/items", None);
+            if !text {
+                print(&v);
+                return;
+            }
+            match v["folder"].as_str() {
+                None => println!("No review folder is open."),
+                Some(f) => println!("{f}: {} of {} done", v["done"], v["total"]),
+            }
+            for it in v["items"].as_array().into_iter().flatten() {
+                let videos: Vec<&str> = it["videos"].as_array().into_iter().flatten().filter_map(|x| x["name"].as_str()).collect();
+                println!(
+                    "{} #{} [{}] {} - {} comments ({}){}",
+                    if it["current"] == true { ">" } else { " " },
+                    it["id"],
+                    it["status"].as_str().unwrap_or("?"),
+                    it["name"].as_str().unwrap_or(""),
+                    it["comments"],
+                    videos.join(" | "),
+                    it["added_by"].as_str().map(|a| format!(" from {a}")).unwrap_or_default()
+                );
+            }
+        }
+        "item" => {
+            let status = args.opt("--status");
+            let id = args.rest();
+            let [id] = id.as_slice() else { fail(1, "duo item ID [--status new|seen|done]") };
+            match status {
+                Some(s) => print(&conn.json("POST", &format!("/v1/items/{id}"), Some(&json!({ "status": s })))),
+                None => print(&conn.json("POST", &format!("/v1/items/{id}/open"), None)),
+            }
+        }
+        "add" => {
+            let name = args.opt("--name");
+            let author = args.opt("--author");
+            let open = args.flag("--open");
+            let videos: Vec<String> = args.rest().iter().map(|f| std::path::absolute(f).map(|p| p.display().to_string()).unwrap_or_else(|_| f.clone())).collect();
+            if videos.is_empty() || videos.len() > 2 {
+                fail(1, "duo add VIDEO [VIDEO] [--name N] [--author NAME] [--open]");
+            }
+            let mut body = json!({ "videos": videos, "open": open });
+            if let Some(n) = name {
+                body["name"] = n.into();
+            }
+            if let Some(a) = author {
+                body["author"] = a.into();
+            }
+            print(&conn.json("POST", "/v1/items", Some(&body)));
         }
         "shots" => shots(&conn, &mut args),
         "shot" => {
             let mut q = Vec::new();
+            if let Some(i) = args.opt("--item") {
+                q.push(("item", i));
+            }
             if let Some(id) = args.opt("--comment") {
                 q.push(("comment", id));
                 if args.flag("--end") {
@@ -271,6 +350,9 @@ fn main() {
         "comment" => {
             let video = args.opt("--video").unwrap_or_else(|| fail(1, "--video A or B is needed"));
             let mut body = json!({ "video": video });
+            if let Some(i) = args.num::<u64>("--item") {
+                body["item"] = i.into();
+            }
             if let Some(f) = args.opt("--frames") {
                 let (a, b) = f.split_once(['-', ':', '–']).unwrap_or((&f, &f));
                 let p = |s: &str| s.trim().parse::<i64>().unwrap_or_else(|_| fail(1, format!("--frames: {f}: use FROM-TO")));
@@ -302,9 +384,11 @@ fn main() {
             print(&conn.json("POST", "/v1/comments", Some(&body)));
         }
         "delete" => {
+            let item = args.opt("--item");
             let id = args.rest();
-            let [id] = id.as_slice() else { fail(1, "duo delete ID") };
-            print(&conn.json("DELETE", &format!("/v1/comments/{id}"), None));
+            let [id] = id.as_slice() else { fail(1, "duo delete ID [--item ITEM]") };
+            let q = item.map(|i| format!("?item={i}")).unwrap_or_default();
+            print(&conn.json("DELETE", &format!("/v1/comments/{id}{q}"), None));
         }
         "open" => {
             let files: Vec<String> = args
@@ -312,8 +396,14 @@ fn main() {
                 .iter()
                 .map(|f| std::path::absolute(f).map(|p| p.display().to_string()).unwrap_or_else(|_| f.clone()))
                 .collect();
+            if let [one] = files.as_slice() {
+                if Path::new(one).is_dir() {
+                    print(&conn.json("POST", "/v1/open", Some(&json!({ "folder": one }))));
+                    return;
+                }
+            }
             if files.is_empty() || files.len() > 2 {
-                fail(1, "duo open VIDEO [VIDEO] or duo open PROJECT.duo");
+                fail(1, "duo open VIDEO [VIDEO], duo open PROJECT.duo or duo open FOLDER");
             }
             print(&conn.json("POST", "/v1/open", Some(&json!({ "files": files }))));
         }
@@ -348,19 +438,58 @@ fn main() {
     }
 }
 
+/// `--item ID` or `--all`.
+fn item_arg(args: &mut Args) -> Option<String> {
+    if args.flag("--all") { Some("all".into()) } else { args.opt("--item") }
+}
+
+fn comments_path(item: &Option<String>) -> String {
+    match item {
+        Some(i) => format!("/v1/comments?{}", query(&[("item", i.clone())])),
+        None => "/v1/comments".into(),
+    }
+}
+
 fn shots(conn: &Conn, args: &mut Args) {
     let dir = PathBuf::from(args.opt("--out").unwrap_or_else(|| "duo-shots".into()));
     let ends = args.flag("--ends");
     let clean = args.flag("--clean");
     let height = args.opt("--height");
+    let item = item_arg(args);
     args.done();
     let dir = std::path::absolute(&dir).unwrap_or(dir);
     std::fs::create_dir_all(&dir).unwrap_or_else(|e| fail(1, format!("{}: {e}", dir.display())));
-    let mut v = conn.json("GET", "/v1/comments", None);
+    let mut v = conn.json("GET", &comments_path(&item), None);
+    if item.as_deref() == Some("all") {
+        // A subfolder per clip that has comments.
+        for it in v["items"].as_array_mut().into_iter().flatten() {
+            if it["comments"].as_array().is_none_or(|c| c.is_empty()) {
+                continue;
+            }
+            let id = it["item"]["id"].as_u64().unwrap_or(0);
+            let name: String = it["item"]["name"].as_str().unwrap_or("").chars().map(|c| if c.is_alphanumeric() || "-_".contains(c) { c } else { '_' }).take(48).collect();
+            let sub = dir.join(format!("{id}-{name}"));
+            std::fs::create_dir_all(&sub).unwrap_or_else(|e| fail(1, format!("{}: {e}", sub.display())));
+            item_shots(conn, it, &sub, Some(id), ends, clean, &height);
+        }
+    } else {
+        let id = item.and_then(|i| i.parse().ok());
+        item_shots(conn, &mut v, &dir, id, ends, clean, &height);
+    }
+    let file = dir.join("comments.json");
+    std::fs::write(&file, serde_json::to_vec_pretty(&v).unwrap()).unwrap_or_else(|e| fail(1, format!("{}: {e}", file.display())));
+    print(&v);
+}
+
+/// Saves the shots of the comments in `v` (one clip) to `dir`, adding their paths to `v`.
+fn item_shots(conn: &Conn, v: &mut Value, dir: &Path, item: Option<u64>, ends: bool, clean: bool, height: &Option<String>) {
     let loaded: Vec<String> = v["videos"].as_array().into_iter().flatten().filter(|x| x["frames"].is_u64()).filter_map(|x| x["id"].as_str().map(str::to_owned)).collect();
     let extra = |q: &mut Vec<(&str, String)>| {
-        if let Some(h) = &height {
+        if let Some(h) = height {
             q.push(("height", h.clone()));
+        }
+        if let Some(i) = item {
+            q.push(("item", i.to_string()));
         }
     };
     for c in v["comments"].as_array_mut().into_iter().flatten() {
@@ -387,13 +516,18 @@ fn shots(conn: &Conn, args: &mut Args) {
         }
         c["shots"] = shots.into();
     }
-    let file = dir.join("comments.json");
-    std::fs::write(&file, serde_json::to_vec_pretty(&v).unwrap()).unwrap_or_else(|e| fail(1, format!("{}: {e}", file.display())));
-    print(&v);
 }
 
 fn print_text(v: &Value) {
-    for video in v["videos"].as_array().into_iter().flatten().filter(|x| x["open"].as_bool() == Some(true)) {
+    if let Some(it) = v.get("item").filter(|i| i.is_object()) {
+        println!("Item #{} {} [{}]", it["id"], it["name"].as_str().unwrap_or(""), it["status"].as_str().unwrap_or("?"));
+    }
+    for video in v["videos"].as_array().into_iter().flatten().filter(|x| x["open"].as_bool() != Some(false)) {
+        if !video["width"].is_u64() {
+            let why = if video["missing"] == true { "file not found" } else { "not loaded" };
+            println!("Video {}: {} ({why})", video["id"].as_str().unwrap_or("?"), video["name"].as_str().unwrap_or(""));
+            continue;
+        }
         println!(
             "Video {}: {} ({}x{}, {} fps, {} frames)",
             video["id"].as_str().unwrap_or("?"),

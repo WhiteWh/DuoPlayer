@@ -267,6 +267,16 @@ impl App {
             .ok()
             .and_then(|e| e.parent().map(|d| d.join(update::CLI_ASSET)))
             .map_or_else(|| update::CLI_ASSET.to_owned(), |p| p.display().to_string());
+        let folder = match &self.library.ws {
+            Some(w) => format!(
+                "\nI'm reviewing a folder of clips: {}. Put new renders there (they show up in my list by themselves), \
+or add pairs to compare with `duo add before.mp4 after.mp4 --name \"...\"`. `duo items --text` lists the clips and \
+which ones I marked done; `duo comments --all --text` and `duo shots --all --out <folder>` cover every clip at once, \
+`--item ID` one clip.\n",
+                w.folder.display()
+            ),
+            None => String::new(),
+        };
         format!(
             "DuoPlayer is open on my computer with the animation I'm reviewing and my comments on it \
 (drawings and text notes, each tied to a range of frames of video A or B).\n\
@@ -279,7 +289,7 @@ Use its command line tool to work with it: \"{duo}\" (run `\"{duo}\" help` for e
 - `duo comment --video A --frames 10-20 --text \"...\"` adds your own comment on the video for me to see.\n\
 \n\
 Go through my comments, fix the animation, render it again to the same file, run `duo reload`, \
-and reply with `duo comment` where something needs my attention.\n"
+and reply with `duo comment` where something needs my attention.\n{folder}"
         )
     }
 }

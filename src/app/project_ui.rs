@@ -69,17 +69,21 @@ fn same_file(a: &Path, b: &Path) -> bool {
 }
 
 impl App {
-    fn dirty(&self) -> bool {
+    pub(super) fn dirty(&self) -> bool {
         self.project.saved.as_ref() != Some(&self.snapshot())
     }
 
     /// Whether closing or replacing the project should offer to save it: a saved project
     /// that changed, or a new one with drawings (videos alone are just playback).
     fn needs_prompt(&self) -> bool {
-        self.dirty() && (self.project.path.is_some() || !self.layers.list.is_empty())
+        // An item of a review folder is saved in the folder as it changes.
+        self.dirty() && !self.in_review_item() && (self.project.path.is_some() || !self.layers.list.is_empty())
     }
 
     fn project_name(&self) -> String {
+        if let Some(i) = self.current_item().filter(|i| i.data.is_some()) {
+            return i.name.clone();
+        }
         match &self.project.path {
             Some(p) => p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
             None => self.tr().untitled.to_owned(),
@@ -104,7 +108,20 @@ impl App {
                 self.project.allow_close = true;
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
-            After::New => self.new_project(),
+            After::New => {
+                self.close_folder();
+                self.new_project();
+            }
+            After::OpenFolderDialog => {
+                let tr = self.tr();
+                let picked = rfd::FileDialog::new().set_title(tr.open_folder).pick_folder();
+                self.last_tick = None;
+                if let Some(p) = picked {
+                    self.open_folder(p, ctx);
+                }
+            }
+            After::OpenFolder(p) => self.open_folder(p, ctx),
+            After::Item(id) => self.select_item(id, ctx),
             After::OpenDialog => {
                 let tr = self.tr();
                 let picked = rfd::FileDialog::new()
@@ -135,6 +152,12 @@ impl App {
     }
 
     pub(super) fn save(&mut self, then: Option<After>) {
+        // A review folder item is saved in the folder.
+        if self.in_review_item() && self.project.path.is_none() {
+            self.store_item();
+            self.library.notice = Some((self.tr().saved_in_folder.to_owned(), Instant::now()));
+            return;
+        }
         match self.project.path.clone() {
             Some(p) => self.start_save(p, self.project.embedded, then),
             None => self.save_as_then(then),
@@ -238,6 +261,16 @@ impl App {
         self.project.embedded = saved.embed;
         self.settings.embed = saved.embed;
         self.settings.add_recent(&saved.target);
+        // A review folder item saved as a project: from now on the item is that project.
+        if self.in_review_item() {
+            if let Some(ws) = &mut self.library.ws {
+                let rel = project::relative_to(&saved.target, &ws.folder).unwrap_or_else(|| saved.target.clone());
+                if let Some(item) = ws.current.and_then(|c| ws.get_mut(c)) {
+                    item.project = Some(rel.display().to_string());
+                    item.data = None;
+                }
+            }
+        }
         self.project.path = Some(saved.target);
         if let Some(a) = then {
             self.run_after(a, ctx);
@@ -291,12 +324,20 @@ impl App {
         let mut chosen: Option<After> = None;
         let (mut save, mut save_as) = (false, false);
         let recent = self.settings.recent.clone();
+        let folder_open = self.library.ws.is_some();
+        let mut close_folder = false;
         egui::Popup::menu(&resp).width(300.0).gap(4.0).show(|ui| {
             if widgets::menu_item(ui, Some(Icon::Plus), tr.new_project, "Ctrl+N", false).clicked() {
                 chosen = Some(After::New);
             }
             if widgets::menu_item(ui, Some(Icon::Open), tr.open_project, "Ctrl+O", false).clicked() {
                 chosen = Some(After::OpenDialog);
+            }
+            if widgets::menu_item(ui, Some(Icon::Library), tr.open_folder, "Ctrl+Shift+O", false).clicked() {
+                chosen = Some(After::OpenFolderDialog);
+            }
+            if folder_open && widgets::menu_item(ui, Some(Icon::Close), tr.close_folder, "", false).clicked() {
+                close_folder = true;
             }
             ui.separator();
             if widgets::menu_item(ui, None, tr.save, "Ctrl+S", false).clicked() {
@@ -318,6 +359,9 @@ impl App {
             }
         });
         let ctx = ui.ctx().clone();
+        if close_folder {
+            self.close_folder();
+        }
         if save {
             self.save(None);
         }

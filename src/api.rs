@@ -3,6 +3,8 @@
 //! An agent reads the user's comments (layers: drawings and text on frame ranges of a video),
 //! renders frames with them as PNG, waits for the user to hand comments over, adds comments of
 //! its own, and opens or reloads videos (after it renders a new version of an animation).
+//! With a review folder open it also lists the folder's clips, reads the comments of any or
+//! all of them, adds clips (pairs of videos), and moves the user between them.
 //!
 //! Where to connect is written to `%APPDATA%\DuoPlayer\api.json` (port and a token) while the
 //! app runs. Every request carries the token (`Authorization: Bearer <token>`); requests from
@@ -23,7 +25,12 @@ use eframe::egui;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::decoder::{MediaSource, VideoInfo};
 use crate::export::{Input, Overlay};
+use crate::layers::{Layer, Tool};
+use crate::project::ProjectData;
+use crate::theme::SLOT_NAMES;
+use crate::workspace::Status;
 
 /// Port tried first, so that it stays the same between runs; any free one otherwise.
 pub const PREFERRED_PORT: u16 = 47651;
@@ -41,6 +48,8 @@ pub fn info_file() -> Option<PathBuf> {
 /// A comment an agent adds.
 #[derive(Clone, Debug, Deserialize)]
 pub struct NewComment {
+    /// The clip of the review folder; default: the one on screen.
+    pub item: Option<u64>,
     /// "A" or "B".
     pub video: String,
     /// First and last frame; or `frame` for one; default: the frame on screen.
@@ -77,7 +86,33 @@ pub enum Command {
     Seek { video: Option<usize>, frame: Option<i64>, time: Option<f64> },
     Play(bool),
     AddComment(NewComment, Sender<Result<u64, String>>),
-    Delete(u64, Sender<bool>),
+    Delete { id: u64, item: Option<u64>, reply: Sender<bool> },
+    OpenFolder(PathBuf),
+    /// Show a clip of the review folder.
+    SelectItem(u64, Sender<bool>),
+    SetStatus(u64, Status, Sender<bool>),
+    /// Add a clip of one or two videos to the review folder.
+    AddItem { videos: Vec<PathBuf>, name: Option<String>, author: String, open: bool, reply: Sender<Result<u64, String>> },
+}
+
+/// A clip of the review folder, as the API sees it.
+#[derive(Clone)]
+pub struct SharedItem {
+    pub id: u64,
+    pub name: String,
+    pub status: Status,
+    pub added_by: String,
+    /// Its project file, when it has one (its state is there).
+    pub project: Option<PathBuf>,
+    pub data: Option<ProjectData>,
+    pub sources: [Option<MediaSource>; 2],
+}
+
+#[derive(Clone)]
+pub struct SharedFolder {
+    pub path: PathBuf,
+    pub current: Option<u64>,
+    pub items: Vec<SharedItem>,
 }
 
 /// What the app publishes for the API.
@@ -91,6 +126,93 @@ pub struct Shared {
     /// Goes up when the user sends the comments to the agent.
     pub handoff: u64,
     pub last_request: Option<Instant>,
+    /// The review folder, if one is open.
+    pub folder: Option<SharedFolder>,
+    /// Name of a comment that has none ("Comment {}"), in the user's language.
+    pub layer_n: &'static str,
+}
+
+pub fn round(v: f32) -> f64 {
+    (v as f64 * 10000.0).round() / 10000.0
+}
+
+pub fn hex(c: [u8; 4]) -> String {
+    if c[3] == 255 { format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2]) } else { format!("#{:02x}{:02x}{:02x}{:02x}", c[0], c[1], c[2], c[3]) }
+}
+
+pub fn tool_name(t: Tool) -> &'static str {
+    match t {
+        Tool::Pen => "pen",
+        Tool::Line => "line",
+        Tool::Arrow => "arrow",
+        Tool::Rect => "rect",
+        Tool::Ellipse => "ellipse",
+        Tool::Text => "text",
+        Tool::Eraser => "eraser",
+    }
+}
+
+/// The comments as agents read them; `infos` are the videos' details where known.
+pub fn comments_json(layers: &[Layer], infos: [Option<&VideoInfo>; 2], layer_n: &str) -> Vec<Value> {
+    layers
+        .iter()
+        .enumerate()
+        .map(|(index, l)| {
+            let info = infos.get(l.slot).copied().flatten();
+            let (w, h) = info.map_or((0.0, 0.0), |i| (i.width as f32, i.height as f32));
+            let marks: Vec<Value> = l
+                .marks
+                .iter()
+                .map(|m| {
+                    let mut v = json!({
+                        "type": tool_name(m.tool),
+                        "color": hex(m.color),
+                        "points": m.points.iter().map(|p| [round(p[0]), round(p[1])]).collect::<Vec<_>>(),
+                    });
+                    let o = v.as_object_mut().unwrap();
+                    if info.is_some() {
+                        o.insert("points_px".into(), m.points.iter().map(|p| [(p[0] * w).round(), (p[1] * h).round()]).collect::<Vec<_>>().into());
+                    }
+                    if m.tool == Tool::Text {
+                        o.insert("text".into(), m.text.clone().into());
+                        o.insert("size".into(), round(m.width).into());
+                    } else {
+                        o.insert("width".into(), round(m.width).into());
+                    }
+                    v
+                })
+                .collect();
+            let text: Vec<&str> = l.marks.iter().filter(|m| m.tool == Tool::Text).map(|m| m.text.as_str()).collect();
+            let name = if l.name.is_empty() { crate::i18n::fill(layer_n, &[&(index + 1)]) } else { l.name.clone() };
+            let mut v = json!({
+                "id": l.id,
+                "video": SLOT_NAMES[l.slot.min(1)],
+                "name": name,
+                "author": if l.author.is_empty() { "user" } else { l.author.as_str() },
+                "frames": [l.from, l.to],
+                "visible": l.visible,
+                "text": text.join("\n"),
+                "marks": marks,
+            });
+            if let Some(info) = info {
+                v["time"] = json!([round(info.frame_time(l.from) as f32), round(info.frame_time(l.to) as f32)]);
+            }
+            v
+        })
+        .collect()
+}
+
+/// Where a video is, for agents.
+pub fn source_json(o: &mut serde_json::Map<String, Value>, s: &MediaSource) {
+    match s {
+        MediaSource::File(p) => {
+            o.insert("path".into(), p.display().to_string().into());
+            o.insert("missing".into(), (!p.is_file()).into());
+        }
+        MediaSource::Region { file, .. } => {
+            o.insert("embedded_in".into(), file.display().to_string().into());
+        }
+    }
 }
 
 pub struct Api {
@@ -122,7 +244,7 @@ impl Api {
         let shared = Arc::new((Mutex::new(Shared::default()), Condvar::new()));
         let (tx, rx) = channel();
         let stop = Arc::new(AtomicBool::new(false));
-        let server = Server { shared: shared.clone(), commands: tx, ctx: ctx.clone(), token: token.clone(), port };
+        let server = Server { shared: shared.clone(), commands: tx, ctx: ctx.clone(), token: token.clone(), port, infos: Default::default() };
         let stopped = stop.clone();
         std::thread::Builder::new()
             .name("api".into())
@@ -194,6 +316,17 @@ struct Server {
     ctx: egui::Context,
     token: String,
     port: u16,
+    /// Details of videos of clips not on screen, read once.
+    infos: Arc<Mutex<HashMap<(MediaSource, Option<std::time::SystemTime>), Option<VideoInfo>>>>,
+}
+
+/// A clip's state: from its project file, or from the review folder.
+fn item_view(it: &SharedItem) -> Option<(ProjectData, [Option<MediaSource>; 2])> {
+    match (&it.project, &it.data) {
+        (Some(p), _) => crate::project::load(p).ok().map(|l| (l.data, l.sources)),
+        (None, Some(d)) => Some((d.clone(), it.sources.clone())),
+        _ => None,
+    }
 }
 
 struct Request {
@@ -300,6 +433,7 @@ impl Server {
             401 => "Unauthorized",
             403 => "Forbidden",
             404 => "Not Found",
+            409 => "Conflict",
             _ => "Error",
         };
         let head = format!(
@@ -347,21 +481,73 @@ impl Server {
                 }
                 Response::json(200, &v)
             }
-            ("GET", "/v1/comments") => {
-                let s = self.lock();
-                let mut v = s.state.clone();
-                if let Some(o) = v.as_object_mut() {
-                    o.insert("revision".into(), s.revision.into());
-                    o.insert("handoff".into(), s.handoff.into());
+            ("GET", "/v1/comments") => match q("item") {
+                None => self.current_comments(),
+                Some("all") => self.all_comments(),
+                Some(id) => {
+                    let Ok(id) = id.parse::<u64>() else { return Response::error(400, "item must be an id or all") };
+                    match self.item_comments(id) {
+                        Some(v) => Response::json(200, &v),
+                        None => Response::error(404, "no such item"),
+                    }
                 }
-                Response::json(200, &v)
+            },
+            ("GET", "/v1/items") => self.items(),
+            ("POST", "/v1/items") => {
+                let videos: Vec<PathBuf> = body["videos"].as_array().into_iter().flatten().filter_map(|f| f.as_str()).map(PathBuf::from).collect();
+                if videos.is_empty() || videos.len() > 2 {
+                    return Response::error(400, "give \"videos\": one or two video files (A, B)");
+                }
+                if let Some(f) = videos.iter().find(|f| !f.is_file()) {
+                    return Response::error(404, format!("no such file: {}", f.display()));
+                }
+                let (tx, rx) = channel();
+                self.send(Command::AddItem {
+                    videos,
+                    name: body["name"].as_str().map(str::to_owned),
+                    author: body["author"].as_str().filter(|a| !a.trim().is_empty()).unwrap_or("agent").to_owned(),
+                    open: body["open"].as_bool().unwrap_or(false),
+                    reply: tx,
+                });
+                match rx.recv_timeout(Duration::from_secs(5)) {
+                    Ok(Ok(id)) => Response::json(200, &json!({ "ok": true, "id": id })),
+                    Ok(Err(e)) => Response::error(409, e),
+                    Err(_) => Response::error(503, "the app did not answer"),
+                }
+            }
+            ("POST", p) if p.starts_with("/v1/items/") => {
+                let rest = &p["/v1/items/".len()..];
+                let (id, open) = match rest.strip_suffix("/open") {
+                    Some(id) => (id, true),
+                    None => (rest, false),
+                };
+                let Ok(id) = id.parse::<u64>() else { return Response::error(400, "bad item id") };
+                let (tx, rx) = channel();
+                if open {
+                    self.send(Command::SelectItem(id, tx));
+                } else {
+                    let Some(status) = body["status"].as_str().and_then(Status::parse) else {
+                        return Response::error(400, "give {\"status\": \"new\" | \"seen\" | \"done\"}, or POST /v1/items/ID/open");
+                    };
+                    self.send(Command::SetStatus(id, status, tx));
+                }
+                match rx.recv_timeout(Duration::from_secs(5)) {
+                    Ok(true) => Response::json(200, &json!({ "ok": true })),
+                    Ok(false) => Response::error(404, "no such item (is a review folder open?)"),
+                    Err(_) => Response::error(503, "the app did not answer"),
+                }
             }
             ("GET", "/v1/wait") => self.wait(req),
             ("GET", "/v1/shot") => self.shot(req),
             ("POST", "/v1/open") => {
-                let files: Vec<PathBuf> = body["files"].as_array().into_iter().flatten().filter_map(|f| f.as_str()).map(PathBuf::from).collect();
+                let mut files: Vec<PathBuf> = body["files"].as_array().into_iter().flatten().filter_map(|f| f.as_str()).map(PathBuf::from).collect();
+                files.extend(body["folder"].as_str().map(PathBuf::from));
+                if let Some(d) = files.iter().find(|f| f.is_dir()) {
+                    self.send(Command::OpenFolder(d.clone()));
+                    return Response::json(200, &json!({ "ok": true }));
+                }
                 if files.is_empty() || files.len() > 2 {
-                    return Response::error(400, "give \"files\": one or two videos, or a .duo project");
+                    return Response::error(400, "give \"files\": one or two videos, or a .duo project; or \"folder\": a folder of clips to review");
                 }
                 if let Some(f) = files.iter().find(|f| !f.is_file()) {
                     return Response::error(404, format!("no such file: {}", f.display()));
@@ -397,8 +583,9 @@ impl Server {
             }
             ("DELETE", p) if p.starts_with("/v1/comments/") => {
                 let Ok(id) = p["/v1/comments/".len()..].parse() else { return Response::error(400, "bad id") };
+                let item = q("item").and_then(|v| v.parse().ok());
                 let (tx, rx) = channel();
-                self.send(Command::Delete(id, tx));
+                self.send(Command::Delete { id, item, reply: tx });
                 match rx.recv_timeout(Duration::from_secs(5)) {
                     Ok(true) => Response::json(200, &json!({ "ok": true })),
                     Ok(false) => Response::error(404, "no such comment"),
@@ -438,37 +625,200 @@ impl Server {
         }
     }
 
+    /// Details of a video of a clip not on screen.
+    fn info(&self, s: &MediaSource) -> Option<VideoInfo> {
+        let modified = match s {
+            MediaSource::File(p) => crate::workspace::modified(p),
+            MediaSource::Region { file, .. } => crate::workspace::modified(file),
+        };
+        let key = (s.clone(), modified);
+        if let Some(i) = self.infos.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+            return i.clone();
+        }
+        let info = mf_thread(|| unsafe { crate::decoder::Source::open(s) }.ok().map(|(_, i)| i));
+        self.infos.lock().unwrap_or_else(|e| e.into_inner()).insert(key, info.clone());
+        info
+    }
+
+    fn current_comments(&self) -> Response {
+        let s = self.lock();
+        let mut v = s.state.clone();
+        if let Some(o) = v.as_object_mut() {
+            o.insert("revision".into(), s.revision.into());
+            o.insert("handoff".into(), s.handoff.into());
+        }
+        Response::json(200, &v)
+    }
+
+    fn item_head(it: &SharedItem, current: bool) -> Value {
+        json!({
+            "id": it.id,
+            "name": it.name,
+            "status": it.status.name(),
+            "current": current,
+            "added_by": if it.added_by.is_empty() { Value::Null } else { it.added_by.clone().into() },
+            "project": it.project.as_ref().map(|p| p.display().to_string()),
+        })
+    }
+
+    /// The videos and comments of a clip; `live` is the app's state when it is on screen.
+    fn item_json(&self, it: &SharedItem, current: bool, live: &Value, layer_n: &str) -> Value {
+        let head = Self::item_head(it, current);
+        if current {
+            return json!({ "item": head, "videos": live["videos"], "comments": live["comments"] });
+        }
+        let Some((data, sources)) = item_view(it) else {
+            return json!({ "item": head, "videos": [], "comments": [], "error": "its project could not be read" });
+        };
+        let infos: [Option<VideoInfo>; 2] = std::array::from_fn(|i| sources[i].as_ref().and_then(|s| self.info(s)));
+        let videos: Vec<Value> = (0..2)
+            .filter_map(|i| {
+                let d = data.slots[i].as_ref()?;
+                let mut v = json!({ "id": SLOT_NAMES[i], "name": d.name });
+                let o = v.as_object_mut().unwrap();
+                if let Some(s) = &sources[i] {
+                    source_json(o, s);
+                }
+                if let Some(info) = &infos[i] {
+                    o.insert("width".into(), info.width.into());
+                    o.insert("height".into(), info.height.into());
+                    o.insert("fps".into(), info.fps.into());
+                    o.insert("frames".into(), (info.last_frame() + 1).into());
+                    o.insert("duration".into(), info.duration.into());
+                    o.insert("trim".into(), json!({ "start": d.start, "end": d.end.unwrap_or(info.duration).min(info.duration), "speed": d.speed }));
+                }
+                Some(v)
+            })
+            .collect();
+        let comments = comments_json(&data.layers, [infos[0].as_ref(), infos[1].as_ref()], layer_n);
+        json!({ "item": head, "videos": videos, "comments": comments })
+    }
+
+    fn folder(&self) -> Option<(SharedFolder, Value, &'static str, u64, u64)> {
+        let s = self.lock();
+        Some((s.folder.clone()?, s.state.clone(), s.layer_n, s.revision, s.handoff))
+    }
+
+    fn item_comments(&self, id: u64) -> Option<Value> {
+        let (f, live, layer_n, revision, handoff) = self.folder()?;
+        let it = f.items.iter().find(|i| i.id == id)?;
+        let mut v = self.item_json(it, f.current == Some(id), &live, layer_n);
+        v["revision"] = revision.into();
+        v["handoff"] = handoff.into();
+        Some(v)
+    }
+
+    fn all_comments(&self) -> Response {
+        let Some((f, live, layer_n, revision, handoff)) = self.folder() else {
+            return Response::error(409, "no review folder is open: POST /v1/open {\"folder\": PATH}, or GET /v1/comments for what is on screen");
+        };
+        let items: Vec<Value> = f.items.iter().map(|it| self.item_json(it, f.current == Some(it.id), &live, layer_n)).collect();
+        Response::json(200, &json!({ "folder": f.path.display().to_string(), "current": f.current, "revision": revision, "handoff": handoff, "items": items }))
+    }
+
+    fn items(&self) -> Response {
+        let Some((f, live, _, revision, handoff)) = self.folder() else {
+            return Response::json(200, &json!({ "folder": null, "items": [] }));
+        };
+        let items: Vec<Value> = f
+            .items
+            .iter()
+            .map(|it| {
+                let current = f.current == Some(it.id);
+                let mut v = Self::item_head(it, current);
+                let view = if current { None } else { item_view(it) };
+                let comments = match (&view, current) {
+                    (_, true) => live["comments"].as_array().map_or(0, |a| a.len()),
+                    (Some((d, _)), _) => d.layers.len(),
+                    (None, _) => 0,
+                };
+                let videos: Vec<Value> = match &view {
+                    Some((d, sources)) => (0..2)
+                        .filter_map(|i| {
+                            let slot = d.slots[i].as_ref()?;
+                            let mut v = json!({ "id": SLOT_NAMES[i], "name": slot.name });
+                            if let Some(s) = &sources[i] {
+                                source_json(v.as_object_mut().unwrap(), s);
+                            }
+                            Some(v)
+                        })
+                        .collect(),
+                    None if current => live["videos"].as_array().cloned().unwrap_or_default().into_iter().filter(|v| v["open"] == true).collect(),
+                    None => Vec::new(),
+                };
+                v["comments"] = comments.into();
+                v["videos"] = videos.into();
+                v
+            })
+            .collect();
+        let done = f.items.iter().filter(|i| i.status == Status::Done).count();
+        Response::json(
+            200,
+            &json!({ "folder": f.path.display().to_string(), "current": f.current, "total": f.items.len(), "done": done, "revision": revision, "handoff": handoff, "items": items }),
+        )
+    }
+
     fn shot(&self, req: &Request) -> Response {
         let q = |k: &str| req.query.get(k).map(String::as_str);
-        let (input, frame, overlay) = {
+        let item = match q("item") {
+            Some(v) => match v.parse::<u64>() {
+                Ok(id) => Some(id),
+                Err(_) => return Response::error(400, "item must be an id"),
+            },
+            None => None,
+        };
+        // The videos (with their comments and trims) and the frame each one shows.
+        let (inputs, frames): ([Option<Input>; 2], [i64; 2]) = {
             let s = self.lock();
-            let layer = q("comment").or(q("layer")).and_then(|v| v.parse::<u64>().ok());
-            let found = layer.and_then(|id| s.inputs.iter().flatten().find_map(|i| i.layers.iter().find(|l| l.id == id).map(|l| (i, l))));
-            if layer.is_some() && found.is_none() {
-                return Response::error(404, "no such comment");
+            let other = item.filter(|id| s.folder.as_ref().is_none_or(|f| f.current != Some(*id)));
+            match other {
+                None => (s.inputs.clone(), std::array::from_fn(|i| s.state["videos"][i]["frame"].as_i64().unwrap_or(0))),
+                Some(id) => {
+                    let Some(it) = s.folder.as_ref().and_then(|f| f.items.iter().find(|i| i.id == id)).cloned() else {
+                        return Response::error(404, "no such item");
+                    };
+                    drop(s);
+                    let Some((data, sources)) = item_view(&it) else { return Response::error(500, "its project could not be read") };
+                    let inputs = std::array::from_fn(|i| {
+                        let (Some(d), Some(src)) = (&data.slots[i], &sources[i]) else { return None };
+                        let info = self.info(src)?;
+                        Some(Input {
+                            source: src.clone(),
+                            start: d.start,
+                            end: d.end.unwrap_or(info.duration),
+                            speed: if d.speed > 0.0 { d.speed } else { 1.0 },
+                            layers: data.layers.iter().filter(|l| l.slot == i).cloned().collect(),
+                            info,
+                        })
+                    });
+                    (inputs, [0, 0])
+                }
             }
-            let video = q("video").and_then(video_index);
-            let input = match (found, video) {
-                (Some((i, _)), _) => i.clone(),
-                (None, Some(v)) => match &s.inputs[v] {
-                    Some(i) => i.clone(),
-                    None => return Response::error(404, "that video is not open"),
-                },
-                (None, None) => return Response::error(400, "give video=A|B and frame=N, or comment=ID"),
-            };
-            let slot = if video.is_some() { video.unwrap() } else { found.map_or(0, |(_, l)| l.slot) };
-            let current = s.state["videos"][slot]["frame"].as_i64().unwrap_or(0);
-            let at_end = q("at") == Some("end");
-            let frame = q("frame").and_then(|v| v.parse().ok()).or(found.map(|(_, l)| if at_end { l.to } else { l.from })).unwrap_or(current);
-            let overlay = match q("layers") {
-                Some("none") | Some("0") | Some("false") => Overlay::None,
-                Some("all") => Overlay::All,
-                _ => match found {
-                    Some((_, l)) if q("layers") == Some("only") || q("layers").is_none() => Overlay::Only(l.id),
-                    _ => Overlay::All,
-                },
-            };
-            (input, frame, overlay)
+        };
+        let layer = q("comment").or(q("layer")).and_then(|v| v.parse::<u64>().ok());
+        let found = layer.and_then(|id| inputs.iter().flatten().find_map(|i| i.layers.iter().find(|l| l.id == id).map(|l| (i, l))));
+        if layer.is_some() && found.is_none() {
+            return Response::error(404, "no such comment");
+        }
+        let video = q("video").and_then(video_index);
+        let input = match (found, video) {
+            (Some((i, _)), _) => i.clone(),
+            (None, Some(v)) => match &inputs[v] {
+                Some(i) => i.clone(),
+                None => return Response::error(404, "that video is not open"),
+            },
+            (None, None) => return Response::error(400, "give video=A|B and frame=N, or comment=ID"),
+        };
+        let slot = video.unwrap_or(found.map_or(0, |(_, l)| l.slot));
+        let at_end = q("at") == Some("end");
+        let frame = q("frame").and_then(|v| v.parse().ok()).or(found.map(|(_, l)| if at_end { l.to } else { l.from })).unwrap_or(frames[slot.min(1)]);
+        let overlay = match q("layers") {
+            Some("none") | Some("0") | Some("false") => Overlay::None,
+            Some("all") => Overlay::All,
+            _ => match found {
+                Some((_, l)) if q("layers") == Some("only") || q("layers").is_none() => Overlay::Only(l.id),
+                _ => Overlay::All,
+            },
         };
         let height = q("height").and_then(|v| v.parse().ok());
         let r = mf_thread(move || crate::export::still(&input, frame, height, overlay));
@@ -480,7 +830,7 @@ impl Server {
 }
 
 /// Runs `f` with COM and Media Foundation started on this thread.
-fn mf_thread<R>(f: impl FnOnce() -> R) -> R {
+pub fn mf_thread<R>(f: impl FnOnce() -> R) -> R {
     use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_NOSOCKET, MFShutdown, MFStartup};
     use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
     let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
@@ -514,7 +864,15 @@ fn endpoints() -> Value {
             "POST /v1/open": "{files: [a, b]}: open videos or a .duo project",
             "POST /v1/reload": "reopen the videos from disk (after rendering a new version), keeping comments and trims",
             "POST /v1/seek": "{video, frame | time}",
-            "POST /v1/play, /v1/pause": "playback"
+            "POST /v1/play, /v1/pause": "playback",
+            "POST /v1/open {folder: PATH}": "open a folder of clips to review (its videos and .duo projects are the items; new files show up as they appear)",
+            "GET /v1/items": "the review folder's clips: id, name, status (new, seen, done), comment count, videos",
+            "POST /v1/items": "{videos: [a, b], name, author, open}: add a clip of one or two videos (A, B) to the review folder",
+            "POST /v1/items/ID/open": "show that clip",
+            "POST /v1/items/ID": "{status: new|seen|done}",
+            "GET /v1/comments?item=ID|all": "the comments of one clip of the review folder, or of all of them",
+            "GET /v1/shot?item=ID&...": "a frame of a clip that is not on screen (with comment=, video=, frame= as above)",
+            "item": "POST /v1/comments and DELETE /v1/comments/ID also take an item (a clip not on screen)"
         }
     })
 }

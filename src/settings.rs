@@ -24,6 +24,12 @@ pub struct Settings {
     pub no_update_check: bool,
     /// Do not let AI agents connect (the local API is off).
     pub api_off: bool,
+    /// Recently opened review folders, newest first.
+    pub recent_folders: Vec<PathBuf>,
+    /// Do not save opened projects as they change.
+    pub no_autosave: bool,
+    /// Start empty instead of with what was open last time.
+    pub no_restore: bool,
 }
 
 fn file() -> Option<PathBuf> {
@@ -60,9 +66,22 @@ impl Settings {
 
     pub fn add_recent(&mut self, path: &Path) {
         let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        if self.recent.first() == Some(&path) {
+            return;
+        }
         self.recent.retain(|p| p != &path);
         self.recent.insert(0, path);
         self.recent.truncate(MAX_RECENT);
+        self.save();
+    }
+
+    pub fn add_recent_folder(&mut self, path: &Path) {
+        if self.recent_folders.first().map(PathBuf::as_path) == Some(path) {
+            return;
+        }
+        self.recent_folders.retain(|p| p != path);
+        self.recent_folders.insert(0, path.to_path_buf());
+        self.recent_folders.truncate(MAX_RECENT);
         self.save();
     }
 

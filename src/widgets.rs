@@ -46,6 +46,7 @@ pub enum Icon {
     MarkOut,
     Single,
     Text,
+    Library,
 }
 
 fn tri(p: &Painter, pts: [Pos2; 3], color: Color32) {
@@ -132,6 +133,15 @@ pub fn paint_icon(p: &Painter, c: Pos2, s: f32, icon: Icon, color: Color32) {
             p.line_segment([at(-0.7, -0.7), at(0.7, -0.7)], thin);
             p.line_segment([at(0.0, -0.7), at(0.0, 0.75)], thin);
             p.line_segment([at(-0.28, 0.75), at(0.28, 0.75)], thin);
+        }
+        Icon::Library => {
+            // A sidebar with a list next to the picture.
+            let r = s * 0.12;
+            p.rect_stroke(Rect::from_min_max(at(-0.95, -0.75), at(0.95, 0.75)), r, thin, StrokeKind::Middle);
+            p.line_segment([at(-0.3, -0.75), at(-0.3, 0.75)], thin);
+            for y in [-0.38, 0.0, 0.38] {
+                p.line_segment([at(-0.72, y), at(-0.52, y)], thin);
+            }
         }
         Icon::Single => {
             p.rect_stroke(Rect::from_min_max(at(-0.95, -0.6), at(0.95, 0.6)), s * 0.12, thin, StrokeKind::Middle);

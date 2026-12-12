@@ -34,7 +34,7 @@ const LOOKAHEAD: f64 = 1.0;
 const NEAR: f64 = 2.5;
 
 /// Where a video's bytes come from.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum MediaSource {
     File(PathBuf),
     /// A byte range inside another file: a video embedded in a project.

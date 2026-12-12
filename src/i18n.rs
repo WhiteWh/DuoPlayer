@@ -77,10 +77,10 @@ strings! {
     settings: "Settings", "Настройки";
     language: "Language", "Язык";
     help: "Keyboard shortcuts", "Горячие клавиши";
-    shortcuts: "Space\tplay / pause\n← / →\tprevious / next frame\nShift + ← / →\t±1 second\nHome / End\tstart / end\n1 / 2 / 3\tside by side / overlay / single\n↑ / ↓\topacity of B\nS\tswap A and B\nL\tloop\nD\tdrawing on / off\nP / A / T / E\tpen / arrow / text / eraser\nCtrl + Z / Y\tundo / redo drawing\nCtrl + N / O / S\tnew / open / save project\nCtrl + E\texport video",
-        "Пробел\tпуск / пауза\n← / →\tкадр назад / вперёд\nShift + ← / →\t±1 секунда\nHome / End\tв начало / в конец\n1 / 2 / 3\tрядом / наложение / одно\n↑ / ↓\tпрозрачность B\nS\tпоменять A и B\nL\tповтор\nD\tрисование вкл. / выкл.\nP / A / T / E\tперо / стрелка / текст / ластик\nCtrl + Z / Y\tотменить / повторить рисование\nCtrl + N / O / S\tновый / открыть / сохранить проект\nCtrl + E\tэкспорт видео";
-    drop_help: "Drop video files into the window: one goes to a free slot, two fill A and B. Drop a .duo file to open a project.",
-        "Видео можно перетащить в окно: один файл — в свободный слот, два — сразу в A и B. Файл .duo откроет проект.";
+    shortcuts: "Space\tplay / pause\n← / →\tprevious / next frame\nShift + ← / →\t±1 second\nHome / End\tstart / end\n1 / 2 / 3\tside by side / overlay / single\n↑ / ↓\topacity of B\nS\tswap A and B\nL\tloop\nD\tdrawing on / off\nP / A / T / E\tpen / arrow / text / eraser\nCtrl + Z / Y\tundo / redo drawing\nCtrl + N / O / S\tnew / open / save project\nCtrl + Shift + O\topen a review folder\nB\tprojects panel\nPgUp / PgDn\tprevious / next clip\nCtrl + Enter\tdone, next clip\nCtrl + E\texport video",
+        "Пробел\tпуск / пауза\n← / →\tкадр назад / вперёд\nShift + ← / →\t±1 секунда\nHome / End\tв начало / в конец\n1 / 2 / 3\tрядом / наложение / одно\n↑ / ↓\tпрозрачность B\nS\tпоменять A и B\nL\tповтор\nD\tрисование вкл. / выкл.\nP / A / T / E\tперо / стрелка / текст / ластик\nCtrl + Z / Y\tотменить / повторить рисование\nCtrl + N / O / S\tновый / открыть / сохранить проект\nCtrl + Shift + O\tоткрыть папку на просмотр\nB\tпанель проектов\nPgUp / PgDn\tпредыдущий / следующий ролик\nCtrl + Enter\tготово, следующий ролик\nCtrl + E\tэкспорт видео";
+    drop_help: "Drop video files into the window: one goes to a free slot, two fill A and B. Drop a .duo file to open a project, a folder to review its clips.",
+        "Видео можно перетащить в окно: один файл — в свободный слот, два — сразу в A и B. Файл .duo откроет проект, папка — её ролики на просмотр.";
     minimize: "Minimize", "Свернуть";
     maximize: "Maximize", "Развернуть";
     restore: "Restore", "Восстановить";
@@ -92,6 +92,40 @@ strings! {
     new_project: "New project", "Новый проект";
     open_project: "Open project…", "Открыть проект…";
     recent: "Recent projects", "Недавние проекты";
+
+    // Projects panel and review folders
+    projects: "Projects", "Проекты";
+    projects_tip: "Projects and review folders (B)", "Проекты и папки на просмотр (B)";
+    hide_panel: "Hide the panel (B)", "Скрыть панель (B)";
+    open_folder: "Open folder to review…", "Открыть папку на просмотр…";
+    close_folder: "Close the folder", "Закрыть папку";
+    folder_hint: "Open a folder of clips — rendered by an AI agent or sent by a colleague — to go through them one by one and comment. Everything is saved in the folder as you go.",
+        "Откройте папку с роликами — от ИИ-агента или коллеги, — чтобы отсмотреть и откомментировать их по очереди. Всё сохраняется в папке само.";
+    recent_folders: "Recent folders", "Недавние папки";
+    reviewed_of: "{} of {} reviewed", "Просмотрено {} из {}";
+    filter_all: "All", "Все";
+    filter_to_review: "To review", "К просмотру";
+    filter_done: "Done", "Готово";
+    folder_empty: "No videos in this folder yet. New ones appear here as they are added.", "В папке пока нет видео. Новые появятся здесь сами.";
+    nothing_here: "Nothing here", "Здесь пусто";
+    done_next: "Done — next clip", "Готово — следующий";
+    done_next_tip: "Mark this clip as reviewed and open the next one to review (Ctrl+Enter)", "Отметить ролик просмотренным и открыть следующий (Ctrl+Enter)";
+    all_reviewed: "All clips are reviewed", "Все ролики просмотрены";
+    file_missing: "file not found", "файл не найден";
+    n_comments: "{} comments", "комментариев: {}";
+    one_comment: "1 comment", "1 комментарий";
+    added_by: "from {}", "от {}";
+    status_new: "Not opened yet", "Ещё не открывался";
+    status_seen: "Opened", "Открывался";
+    status_done: "Reviewed", "Просмотрен";
+    mark_done: "Mark as reviewed", "Отметить просмотренным";
+    mark_not_done: "Mark as not reviewed", "Снять отметку";
+    show_in_folder: "Show in folder", "Показать в папке";
+    remove_from_list: "Remove from the list", "Убрать из списка";
+    show_removed: "Return removed clips: {}", "Вернуть убранные: {}";
+    saved_in_folder: "Saved in the review folder", "Сохранено в папке";
+    autosave_setting: "Save projects automatically", "Сохранять проекты автоматически";
+    restore_setting: "Reopen the last project at startup", "Открывать последний проект при запуске";
     save: "Save", "Сохранить";
     save_as: "Save as…", "Сохранить как…";
     project_filter: "DuoPlayer project", "Проект DuoPlayer";
@@ -230,7 +264,6 @@ strings! {
     exporting: "Exporting the video…", "Экспортирую видео…";
     frame_of: "Frame {} of {}", "Кадр {} из {}";
     export_done: "The video is ready", "Видео готово";
-    show_in_folder: "Show in folder", "Показать в папке";
     export_failed: "Could not export the video", "Не удалось экспортировать видео";
     mp4_filter: "MP4 video", "Видео MP4";
     export_nothing: "Open at least one video to export.", "Откройте хотя бы одно видео для экспорта.";

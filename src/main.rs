@@ -33,8 +33,10 @@ mod script;
 mod settings;
 mod stream;
 mod text_render;
+mod thumbs;
 mod theme;
 mod update;
+mod workspace;
 mod widgets;
 
 use std::path::PathBuf;
@@ -43,8 +45,9 @@ use std::sync::Arc;
 use eframe::egui;
 
 fn main() -> eframe::Result {
-    // Files passed on the command line (or dropped onto the exe): a project, or videos for A and B.
-    let files: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).filter(|p| p.is_file()).collect();
+    // Files passed on the command line (or dropped onto the exe): a project, a review folder,
+    // or videos for A and B.
+    let files: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).filter(|p| p.exists()).collect();
 
     let icon = egui::IconData { rgba: icon_render::render_icon(64), width: 64, height: 64 };
     let options = eframe::NativeOptions {
