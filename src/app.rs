@@ -718,6 +718,7 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // Stop serving agents before the new version starts and takes the port.
+        dlog!("exit: restart {}", self.restart);
         self.agent.api = None;
         if self.restart {
             crate::update::restart(self.restart_args());

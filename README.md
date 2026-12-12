@@ -125,6 +125,14 @@ Tests that need video files run when these environment variables are set:
 | `DUO_TEST_OFFSET_FILE` | decoder: clips whose first frame starts after 0 |
 | `DUO_TEST_EXPORT_A`, `DUO_TEST_EXPORT_B` | export |
 
+Debug builds have a few switches for trying things by hand:
+
+| Variable | Effect |
+| --- | --- |
+| `DUO_API_FILE` | where the app writes, and `duo` reads, the API port and token (instead of `%APPDATA%`) |
+| `DUO_FAKE_VERSION` | pretend to be this version, to be offered an update |
+| `DUO_UPDATE_RELEASE` | read the release from this JSON file; its assets may be `file:///` paths |
+
 `examples/gen.rs` generates test clips with the frame number encoded in every frame:
 
 ```

@@ -81,6 +81,11 @@ pub fn current() -> String {
 }
 
 pub fn latest() -> Result<Release, String> {
+    // Debug builds: a release described by a local file (`DUO_UPDATE_RELEASE`).
+    #[cfg(debug_assertions)]
+    if let Ok(f) = std::env::var("DUO_UPDATE_RELEASE") {
+        return serde_json::from_slice(&std::fs::read(f).map_err(|e| e.to_string())?).map_err(|e| e.to_string());
+    }
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
     let body = crate::net::get(&url, "application/vnd.github+json", |_, _| true)?;
     serde_json::from_slice(&body).map_err(|e| e.to_string())
@@ -99,6 +104,9 @@ impl Updater {
     }
 
     fn set(&self, s: Status, ctx: &egui::Context) {
+        if !matches!(s, Status::Downloading { .. }) {
+            dlog!("update: {s:?}");
+        }
         *self.status.lock().unwrap_or_else(|e| e.into_inner()) = s;
         ctx.request_repaint();
     }

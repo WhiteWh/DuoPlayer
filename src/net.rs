@@ -42,6 +42,13 @@ fn query_number(req: &Handle, what: u32) -> Option<u32> {
 
 /// Downloads `url` (https only). `progress(received, total)` returns false to cancel.
 pub fn get(url: &str, accept: &str, mut progress: impl FnMut(u64, Option<u64>) -> bool) -> Result<Vec<u8>, String> {
+    // Debug builds: local files, to try updates without a network.
+    #[cfg(debug_assertions)]
+    if let Some(p) = url.strip_prefix("file:///") {
+        let b = std::fs::read(p).map_err(|e| e.to_string())?;
+        progress(b.len() as u64, Some(b.len() as u64));
+        return Ok(b);
+    }
     let rest = url.strip_prefix("https://").ok_or("not an https address")?;
     let (host, path) = match rest.split_once('/') {
         Some((h, p)) => (h, format!("/{p}")),
