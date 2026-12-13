@@ -541,6 +541,12 @@ pub(crate) struct MfSource {
     native: IMFMediaType,
     layout: Layout,
     fps: f64,
+    /// How late Media Foundation puts the first frame, taken off every time. It does not apply
+    /// an MP4's edit list, so a clip with B-frames (x264 through ffmpeg) starts a few frames
+    /// after 0 and would lose as many at the end, and run that much behind a clip without.
+    shift: f64,
+    /// The first frame, read at opening to find `shift`: the first `read` returns it.
+    pending: Option<Sample>,
 }
 
 impl Source {
@@ -764,7 +770,9 @@ impl MfSource {
                 first_pts: 0.0,
                 has_audio,
             };
-            Ok((Self { reader, native, layout, fps }, info))
+            let mut s = Self { reader, native, layout, fps, shift: 0.0, pending: None };
+            s.find_shift();
+            Ok((s, info))
         }
     }
 
@@ -796,13 +804,37 @@ impl MfSource {
         }
     }
 
+    /// Reads the first frame: a start a few frames after 0 is the delay of B-frames, which the
+    /// edit list (not applied by Media Foundation) takes back. A later start is the clip's own.
+    fn find_shift(&mut self) {
+        let fd = if self.fps > 0.0 { 1.0 / self.fps } else { 0.0 };
+        for _ in 0..1000 {
+            match self.read(fd) {
+                Ok(Read::Frame(f)) => {
+                    let fd = if fd > 0.0 { fd } else { f.dur };
+                    if f.pts > EPS && f.pts <= 4.5 * fd {
+                        self.shift = f.pts;
+                    }
+                    self.pending = Some(Sample { pts: f.pts - self.shift, ..f });
+                    return;
+                }
+                Ok(Read::Again) => {}
+                Ok(Read::End) | Err(_) => return,
+            }
+        }
+    }
+
     fn seek(&mut self, t: f64) -> windows::core::Result<()> {
-        let hns = (t.max(0.0) * HNS) as i64;
+        self.pending = None;
+        let hns = ((t.max(0.0) + self.shift) * HNS) as i64;
         unsafe { self.reader.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(hns)) }
     }
 
     /// Decodes the next sample. `frame_dur` is used when the sample carries no duration.
     fn read(&mut self, frame_dur: f64) -> windows::core::Result<Read> {
+        if let Some(first) = self.pending.take() {
+            return Ok(Read::Frame(first));
+        }
         let mut flags = 0u32;
         let mut ts = 0i64;
         let mut sample: Option<IMFSample> = None;
@@ -821,7 +853,7 @@ impl MfSource {
             .filter(|d| *d > 0)
             .map(|d| d as f64 / HNS)
             .unwrap_or(frame_dur);
-        Ok(Read::Frame(Sample { pts: ts as f64 / HNS, dur, inner: Inner::Mf(sample) }))
+        Ok(Read::Frame(Sample { pts: ts as f64 / HNS - self.shift, dur, inner: Inner::Mf(sample) }))
     }
 
     /// Copies a decoded NV12 sample into a tightly packed picture.
@@ -1125,6 +1157,36 @@ mod tests {
         assert_eq!(changes, 1, "the picture at 0 kept changing");
     }
 
+    /// The same clip keeps all its frames from 0 to its end: Media Foundation puts the first
+    /// frame of x264 with B-frames a few frames late. Run with DUO_TEST_OFFSET_FILE=clip.mp4.
+    #[test]
+    fn offset_clip_keeps_every_frame() {
+        let Ok(path) = std::env::var("DUO_TEST_OFFSET_FILE") else {
+            eprintln!("DUO_TEST_OFFSET_FILE not set, skipping");
+            return;
+        };
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let _ = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
+        }
+        let (mut src, info) = unsafe { Source::open(&MediaSource::File(PathBuf::from(&path))).unwrap() };
+        let mut pts = Vec::new();
+        loop {
+            match src.read(info.frame_dur()).unwrap() {
+                Read::Frame(s) => pts.push(s.pts),
+                Read::Again => {}
+                Read::End => break,
+            }
+        }
+        println!("{} frames, {:.4}..{:.4}, duration {:.4}", pts.len(), pts[0], pts[pts.len() - 1], info.duration);
+        assert!(pts[0].abs() < EPS, "first frame at {}", pts[0]);
+        assert_eq!(pts.len() as i64, info.last_frame() + 1, "frames read vs counted");
+        // After a seek too.
+        src.seek(0.5).unwrap();
+        let Read::Frame(s) = src.read(info.frame_dur()).unwrap() else { panic!("nothing after seeking") };
+        assert!(s.pts <= 0.5 + EPS, "seeked to {}", s.pts);
+    }
+
     /// Drags the playhead from the end to the start in 1.5 s (60 updates/s), like a user
     /// scrubbing backward, and reports how often the picture changed and how far it lagged.
     /// Run with DUO_TEST_SCRUB_FILE=clip.mp4.
@@ -1236,3 +1298,4 @@ mod tests {
         println!("paused at 1.0 s: private {} MB, seeks {}", private_mb(), seeks(&v));
     }
 }
+
