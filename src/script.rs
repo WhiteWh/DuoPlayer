@@ -1,7 +1,10 @@
 //! Debug builds only: scripted input for UI tests, fed through
 //! `App::raw_input_hook`. Set `DUO_SCRIPT`, e.g.
 //! `wait 1500; click 1000 640; drag 40 760 200 760; key Space; key ArrowRight shift; drop a.mp4|b.mp4`.
-//! Coordinates are egui points inside the window's client area.
+//! `path x1 y1 x2 y2 ...` drags through several points (a pen stroke); `glide x y` moves the
+//! pointer there in small steps. Coordinates are egui
+//! points inside the window's client area. With `DUO_CURSOR` set, a mouse cursor is painted
+//! where the script points, for screen recordings.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -46,21 +49,36 @@ impl Script {
             Step::Event(Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE })
         };
         let moved = |pos: Pos2| Step::Event(Event::PointerMoved(pos));
+        // Where the pointer is, for glides.
+        let mut at = pos2(0.0, 0.0);
         for cmd in text.split(';') {
             let cmd = cmd.trim();
             let w: Vec<&str> = cmd.split_whitespace().collect();
             let num = |i: usize| w.get(i).and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
             match w.first().copied() {
                 Some("wait") => t += Duration::from_millis(num(1) as u64),
-                Some("move") => push(&mut t, moved(pos2(num(1), num(2)))),
+                Some("move") => {
+                    at = pos2(num(1), num(2));
+                    push(&mut t, moved(at));
+                }
+                Some("glide") => {
+                    let to = pos2(num(1), num(2));
+                    for i in 1..=12 {
+                        let k = i as f32 / 12.0;
+                        push(&mut t, moved(at.lerp(to, k * k * (3.0 - 2.0 * k))));
+                    }
+                    at = to;
+                }
                 Some("click") => {
                     let p = pos2(num(1), num(2));
+                    at = p;
                     push(&mut t, moved(p));
                     push(&mut t, btn(p, true));
                     push(&mut t, btn(p, false));
                 }
                 Some("drag") => {
                     let (a, b) = (pos2(num(1), num(2)), pos2(num(3), num(4)));
+                    at = b;
                     push(&mut t, moved(a));
                     push(&mut t, btn(a, true));
                     for i in 1..=15 {
@@ -80,6 +98,19 @@ impl Script {
                         push(&mut t, Step::Event(Event::Key { key, physical_key: None, pressed, repeat: false, modifiers }));
                     }
                     push(&mut t, Step::Event(Event::ModifiersChanged(Modifiers::NONE)));
+                }
+                Some("path") => {
+                    let pts: Vec<Pos2> = (1..w.len()).step_by(2).map(|i| pos2(num(i), num(i + 1))).collect();
+                    let Some(&first) = pts.first() else { continue };
+                    push(&mut t, moved(first));
+                    push(&mut t, btn(first, true));
+                    for pair in pts.windows(2) {
+                        for i in 1..=3 {
+                            push(&mut t, moved(pair[0].lerp(pair[1], i as f32 / 3.0)));
+                        }
+                    }
+                    at = *pts.last().unwrap();
+                    push(&mut t, btn(at, false));
                 }
                 Some("type") => push(&mut t, Step::Event(Event::Text(cmd[4..].trim().to_owned()))),
                 Some("drop") => {
@@ -114,5 +145,25 @@ impl Script {
         if !self.steps.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(10));
         }
+        if std::env::var_os("DUO_CURSOR").is_some() {
+            paint_cursor(ctx);
+        }
     }
+}
+
+/// An arrow cursor at the pointer, with a ring while the button is down.
+fn paint_cursor(ctx: &egui::Context) {
+    use egui::{Color32, Shape, Stroke, vec2};
+    let (Some(p), down) = ctx.input(|i| (i.pointer.latest_pos(), i.pointer.primary_down())) else { return };
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Debug, egui::Id::unique("script-cursor")));
+    if down {
+        painter.circle(p, 13.0, Color32::from_rgba_unmultiplied(255, 209, 102, 60), Stroke::new(2.0, Color32::from_rgb(255, 209, 102)));
+    }
+    let k = 1.15;
+    let pts = [(0.0, 0.0), (0.0, 17.0), (4.2, 13.2), (7.2, 19.6), (10.0, 18.4), (7.0, 12.2), (12.4, 12.2)];
+    let pts: Vec<Pos2> = pts.iter().map(|&(x, y)| p + vec2(x, y) * k).collect();
+    // The arrow is not convex: fill its head and its tail apart.
+    painter.add(Shape::convex_polygon(vec![pts[0], pts[1], pts[6]], Color32::WHITE, Stroke::NONE));
+    painter.add(Shape::convex_polygon(vec![pts[2], pts[3], pts[4], pts[5]], Color32::WHITE, Stroke::NONE));
+    painter.add(Shape::closed_line(pts, Stroke::new(1.3, Color32::BLACK)));
 }

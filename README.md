@@ -4,7 +4,7 @@ Play two videos at once on Windows, side by side or one over the other, to compa
 
 DuoPlayer is portable: there is nothing to install. Decoding is done by Windows Media Foundation.
 
-![Two versions of a shot side by side in a review folder, with comments, their status and the agent's note](docs/screenshots/review.png)
+![A review round: play the render, comment it on the frame, send it to the agent; its v2 opens next to v1 with the note marked fixed, then wipe between them and accept](docs/demo.gif)
 
 ## Download
 
@@ -96,6 +96,8 @@ Everything is saved in the folder as you go, in `duoplayer-review.json`, so whoe
 ## Versions and comment status
 
 A clip can hold any number of versions: renders of the same shot after each round of fixes.
+
+![Two versions of a shot side by side in a review folder, with comments, their status and the agent's note](docs/screenshots/review.png)
 
 - **A new version** comes from the folder (a file named `NAME_v2`, `NAME_v3`... next to `NAME`), from `duo version FILE`, or from a video dropped into the window (**As a new version**) or added with **Add a version…** in the version menu. It is shown as B, next to the previous version of the same shot as A, so you always compare the fix with what you commented.
 - **Compare any two**: the chip next to each video's name (`v2 ⌄`) lists the clip's versions, newest first, with their comment count; pick one for that slot. `[` and `]` step through consecutive pairs (v1/v2, v2/v3...).
