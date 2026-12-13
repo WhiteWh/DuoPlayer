@@ -77,10 +77,10 @@ strings! {
     settings: "Settings", "Настройки";
     language: "Language", "Язык";
     help: "Keyboard shortcuts", "Горячие клавиши";
-    shortcuts: "Space\tplay / pause\n← / →\tprevious / next frame\nShift + ← / →\t±1 second\nHome / End\tstart / end\n1 / 2 / 3\tside by side / overlay / single\nW / X\twipe / difference\n↑ / ↓\topacity, wipe, gain\nO\tonion skin\n[ / ]\tprevious / next pair of versions\nS\tswap A and B\nL\tloop\nD\tdrawing on / off\nP / A / T / E\tpen / arrow / text / eraser\nCtrl + Z / Y\tundo / redo drawing\nCtrl + N / O / S\tnew / open / save project\nCtrl + Shift + O\topen a review folder\nB\tprojects panel\nPgUp / PgDn\tprevious / next clip\nCtrl + Enter\tdone, next clip\nCtrl + E\texport video",
-        "Пробел\tпуск / пауза\n← / →\tкадр назад / вперёд\nShift + ← / →\t±1 секунда\nHome / End\tв начало / в конец\n1 / 2 / 3\tрядом / наложение / одно\nW / X\tшторка / разница\n↑ / ↓\tпрозрачность, шторка, усиление\nO\tкалька\n[ / ]\tпредыдущая / следующая пара версий\nS\tпоменять A и B\nL\tповтор\nD\tрисование вкл. / выкл.\nP / A / T / E\tперо / стрелка / текст / ластик\nCtrl + Z / Y\tотменить / повторить рисование\nCtrl + N / O / S\tновый / открыть / сохранить проект\nCtrl + Shift + O\tоткрыть папку на просмотр\nB\tпанель проектов\nPgUp / PgDn\tпредыдущий / следующий ролик\nCtrl + Enter\tготово, следующий ролик\nCtrl + E\tэкспорт видео";
-    drop_help: "Drop video files into the window: one goes to a free slot, two fill A and B. Drop a .duo file to open a project, a folder to review its clips.",
-        "Видео можно перетащить в окно: один файл — в свободный слот, два — сразу в A и B. Файл .duo откроет проект, папка — её ролики на просмотр.";
+    shortcuts: "Space\tplay / pause\n← / →\tprevious / next frame\nShift + ← / →\t±1 second\nHome / End\tstart / end\n1 / 2 / 3\tside by side / overlay / single\nW / X\twipe / difference\n↑ / ↓\topacity, wipe, gain\nO\tonion skin\nWheel / middle drag\tzoom / move the picture\nZ or 0\tfit the picture\nH / G\tmirror / shades of grey\nM\tsound on / off\n[ / ]\tprevious / next pair of versions\nS\tswap A and B\nL\tloop\nD\tdrawing on / off\nP / A / T / E\tpen / arrow / text / eraser\nCtrl + Z / Y\tundo / redo drawing\nCtrl + N / O / S\tnew / open / save project\nCtrl + Shift + O\topen a review folder\nB\tprojects panel\nPgUp / PgDn\tprevious / next clip\nCtrl + Enter\tdone, next clip\nCtrl + E\texport video",
+        "Пробел\tпуск / пауза\n← / →\tкадр назад / вперёд\nShift + ← / →\t±1 секунда\nHome / End\tв начало / в конец\n1 / 2 / 3\tрядом / наложение / одно\nW / X\tшторка / разница\n↑ / ↓\tпрозрачность, шторка, усиление\nO\tкалька\nКолесо / средняя кнопка\tзум / сдвиг картинки\nZ или 0\tвписать картинку\nH / G\tотражение / оттенки серого\nM\tзвук вкл. / выкл.\n[ / ]\tпредыдущая / следующая пара версий\nS\tпоменять A и B\nL\tповтор\nD\tрисование вкл. / выкл.\nP / A / T / E\tперо / стрелка / текст / ластик\nCtrl + Z / Y\tотменить / повторить рисование\nCtrl + N / O / S\tновый / открыть / сохранить проект\nCtrl + Shift + O\tоткрыть папку на просмотр\nB\tпанель проектов\nPgUp / PgDn\tпредыдущий / следующий ролик\nCtrl + Enter\tготово, следующий ролик\nCtrl + E\tэкспорт видео";
+    drop_help: "Drop video files into the window: one goes to a free slot, two fill A and B. A frame of a numbered image sequence (PNG, JPG, EXR) brings the whole sequence. Drop a .duo file to open a project, a folder to review its clips.",
+        "Видео можно перетащить в окно: один файл — в свободный слот, два — сразу в A и B. Кадр нумерованной секвенции (PNG, JPG, EXR) откроет всю секвенцию. Файл .duo откроет проект, папка — её ролики на просмотр.";
     minimize: "Minimize", "Свернуть";
     maximize: "Maximize", "Развернуть";
     restore: "Restore", "Восстановить";
@@ -345,6 +345,10 @@ strings! {
     // How the picture is looked at
     flip_tip: "Mirror the picture left to right: poses and silhouettes look fresh (H)", "Отразить картинку по горизонтали: позы и силуэты видны свежим глазом (H)";
     gray_tip: "Shades of grey: light and shadow without colour (G)", "Оттенки серого: свет и тень без цвета (G)";
+    sound_tip: "Sound {}% (M); the mouse wheel over this button sets the volume", "Звук {}% (M); колесо мыши над кнопкой меняет громкость";
+    muted_tip: "Sound off (M)", "Звук выключен (M)";
+    hear_tip: "Hear this video", "Слушать это видео";
+    heard_tip: "The sound you hear is this video's", "Слышен звук этого видео";
     view_mirrored: "Mirrored", "Отражено";
     view_gray: "Grey", "Ч/б";
     view_reset_tip: "Wheel: zoom; middle button (or left, zoomed in): move. Click: back to the plain picture (Z: fit)", "Колесо — масштаб, средняя кнопка (или левая при увеличении) — сдвиг. Нажмите, чтобы вернуть обычный вид (Z — вписать)";

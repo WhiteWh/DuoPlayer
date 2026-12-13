@@ -2,7 +2,10 @@
 //! Every frame carries its index as a strip of black/white blocks in the top-left
 //! corner, so decoded frames can be checked against their timestamps.
 //!
-//! usage: gen <out.mp4> <label> <width> <height> <fps_num> <fps_den> <seconds> <r,g,b>
+//! usage: gen <out.mp4> <label> <width> <height> <fps_num> <fps_den> <seconds> <r,g,b> [first] [audio]
+//!
+//! With "audio": an AAC track, 48 kHz stereo, silent but for a 1 kHz beep of 40 ms at the start of
+//! every second (left louder than right), to check that sound and picture stay together.
 
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
@@ -78,6 +81,7 @@ fn main() -> windows::core::Result<()> {
     // Optional: timestamp of the first frame, in frames (like encoders that start at 2 frames
     // because of B-frame reordering). The frame index blocks still count from 0.
     let first: i64 = a.get(9).map_or(0, |v| v.parse().unwrap());
+    let audio = a.get(10).is_some_and(|v| v == "audio");
     let fps = fn_ as f64 / fd as f64;
     let frames = (secs * fps).round() as usize;
     let dur_hns = (10_000_000.0 / fps) as i64;
@@ -114,6 +118,31 @@ fn main() -> windows::core::Result<()> {
         it.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1)?;
         it.SetUINT32(&MF_MT_DEFAULT_STRIDE, (w * 4) as u32)?;
         writer.SetInputMediaType(stream, &it, None)?;
+
+        const RATE: u32 = 48_000;
+        let sound = if audio {
+            let ot = MFCreateMediaType()?;
+            ot.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+            ot.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC)?;
+            ot.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+            ot.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, RATE)?;
+            ot.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
+            ot.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 24_000)?;
+            let s = writer.AddStream(&ot)?;
+            let it = MFCreateMediaType()?;
+            it.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+            it.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)?;
+            it.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+            it.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, RATE)?;
+            it.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
+            it.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4)?;
+            it.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, RATE * 4)?;
+            writer.SetInputMediaType(s, &it, None)?;
+            Some(s)
+        } else {
+            None
+        };
+        let mut audio_written = 0u64;
         writer.BeginWriting()?;
 
         let base = [rgb[0], rgb[1], rgb[2]];
@@ -162,6 +191,37 @@ fn main() -> windows::core::Result<()> {
             s.SetSampleTime((f as i64 + first) * 10_000_000 * fd as i64 / fn_ as i64)?;
             s.SetSampleDuration(dur_hns)?;
             writer.WriteSample(stream, &s)?;
+
+            // The sound up to the end of this frame.
+            if let Some(astream) = sound {
+                let until = (((f + 1) as f64 / fps) * RATE as f64).round() as u64;
+                let n = (until - audio_written) as usize;
+                let mut pcm = Vec::with_capacity(n * 4);
+                for k in 0..n as u64 {
+                    let i = audio_written + k;
+                    let in_second = i % RATE as u64;
+                    let v = if in_second < RATE as u64 / 25 {
+                        (2.0 * std::f64::consts::PI * 1000.0 * in_second as f64 / RATE as f64).sin() * 0.5
+                    } else {
+                        0.0
+                    };
+                    for ch in [v, v * 0.5] {
+                        pcm.extend_from_slice(&((ch * 32767.0) as i16).to_le_bytes());
+                    }
+                }
+                let buf = MFCreateMemoryBuffer(pcm.len() as u32)?;
+                let mut p = std::ptr::null_mut();
+                buf.Lock(&mut p, None, None)?;
+                std::ptr::copy_nonoverlapping(pcm.as_ptr(), p, pcm.len());
+                buf.Unlock()?;
+                buf.SetCurrentLength(pcm.len() as u32)?;
+                let s = MFCreateSample()?;
+                s.AddBuffer(&buf)?;
+                s.SetSampleTime((audio_written as i64) * 10_000_000 / RATE as i64)?;
+                s.SetSampleDuration(n as i64 * 10_000_000 / RATE as i64)?;
+                writer.WriteSample(astream, &s)?;
+                audio_written = until;
+            }
         }
         writer.Finalize()?;
         println!("wrote {out}: {w}x{h} @ {fps:.3} fps, {frames} frames");

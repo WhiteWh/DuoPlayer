@@ -20,6 +20,7 @@ fn log_time() -> f64 {
 
 mod api;
 mod app;
+mod audio;
 mod decoder;
 mod export;
 mod i18n;

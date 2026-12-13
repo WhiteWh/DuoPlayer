@@ -57,6 +57,10 @@ pub enum Icon {
     Flip,
     /// Shades of grey.
     Gray,
+    /// A speaker with waves: sound on.
+    Sound,
+    /// A speaker, crossed out: sound off.
+    Muted,
 }
 
 fn tri(p: &Painter, pts: [Pos2; 3], color: Color32) {
@@ -182,6 +186,28 @@ pub fn paint_icon(p: &Painter, c: Pos2, s: f32, icon: Icon, color: Color32) {
                 half.push(at(0.8 * a.cos(), 0.8 * a.sin()));
             }
             p.add(Shape::convex_polygon(half, color, Stroke::NONE));
+        }
+        Icon::Sound | Icon::Muted => {
+            // The speaker: a box and a cone.
+            p.add(Shape::convex_polygon(
+                vec![at(-0.9, -0.3), at(-0.5, -0.3), at(0.0, -0.75), at(0.0, 0.75), at(-0.5, 0.3), at(-0.9, 0.3)],
+                color,
+                Stroke::NONE,
+            ));
+            if icon == Icon::Sound {
+                for (r, a) in [(0.45, 0.75), (0.85, 0.85)] {
+                    let pts: Vec<Pos2> = (0..=10)
+                        .map(|k| {
+                            let t = -a + 2.0 * a * k as f32 / 10.0;
+                            at(0.05 + r * t.cos(), r * t.sin())
+                        })
+                        .collect();
+                    p.add(Shape::line(pts, thin));
+                }
+            } else {
+                p.line_segment([at(0.3, -0.35), at(0.95, 0.35)], thin);
+                p.line_segment([at(0.3, 0.35), at(0.95, -0.35)], thin);
+            }
         }
         Icon::Onion => {
             let r = s * 0.12;

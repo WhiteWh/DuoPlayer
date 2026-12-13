@@ -424,6 +424,7 @@ impl Images {
             fps,
             codec: if frames.len() > 1 { format!("{ext} ×{}", frames.len()) } else { ext },
             first_pts: 0.0,
+            has_audio: false,
         };
         Ok((Self { frames: Arc::new(frames), fps, size: (first.width, first.height), next: 0, ahead: OnceLock::new() }, info))
     }

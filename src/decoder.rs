@@ -73,6 +73,8 @@ pub struct VideoInfo {
     /// Time of the first frame: not always 0 (Media Foundation ignores the MP4 edit list, so
     /// streams with B-frames start a frame or two late). Frame numbers count from it.
     pub first_pts: f64,
+    /// There is a sound track.
+    pub has_audio: bool,
 }
 
 impl VideoInfo {
@@ -704,6 +706,20 @@ pub(crate) enum Read {
     End,
 }
 
+/// The bytes of a video for Media Foundation. Through our own stream, which lets other programs
+/// write the file meanwhile: a new version can be rendered over it and reloaded.
+pub(crate) fn byte_stream(source: &MediaSource) -> windows::core::Result<IMFByteStream> {
+    match source {
+        MediaSource::File(path) => {
+            let len = std::fs::metadata(path)
+                .map_err(|e| windows::core::Error::from(windows::core::HRESULT::from_win32(e.raw_os_error().unwrap_or(2) as u32)))?
+                .len();
+            crate::stream::region_byte_stream(path, 0, len, &source.name())
+        }
+        MediaSource::Region { file, offset, length, name } => crate::stream::region_byte_stream(file, *offset, *length, name),
+    }
+}
+
 impl MfSource {
     unsafe fn open(source: &MediaSource) -> windows::core::Result<(Self, VideoInfo)> {
         unsafe {
@@ -711,22 +727,8 @@ impl MfSource {
             MFCreateAttributes(&mut attrs, 2)?;
             let attrs = attrs.unwrap();
             attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)?;
-            let reader = match source {
-                // Through our own stream, which lets other programs write the file meanwhile:
-                // a new version can be rendered over it and reloaded.
-                MediaSource::File(path) => {
-                    let len = std::fs::metadata(path)
-                        .map_err(|e| windows::core::Error::from(windows::core::HRESULT::from_win32(e.raw_os_error().unwrap_or(2) as u32)))?
-                        .len();
-                    let name = source.name();
-                    let stream = crate::stream::region_byte_stream(path, 0, len, &name)?;
-                    MFCreateSourceReaderFromByteStream(&stream, &attrs)?
-                }
-                MediaSource::Region { file, offset, length, name } => {
-                    let stream = crate::stream::region_byte_stream(file, *offset, *length, name)?;
-                    MFCreateSourceReaderFromByteStream(&stream, &attrs)?
-                }
-            };
+            let reader = MFCreateSourceReaderFromByteStream(&byte_stream(source)?, &attrs)?;
+            let has_audio = reader.GetNativeMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32, 0).is_ok();
 
             reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
             reader.SetStreamSelection(VIDEO_STREAM, true)?;
@@ -760,6 +762,7 @@ impl MfSource {
                 fps,
                 codec,
                 first_pts: 0.0,
+                has_audio,
             };
             Ok((Self { reader, native, layout, fps }, info))
         }

@@ -32,9 +32,17 @@ pub struct Settings {
     pub no_restore: bool,
     /// Frames per second of image sequences (0: 24).
     pub seq_fps: f64,
+    /// Sound off.
+    pub muted: bool,
+    /// Loudness, 0..1 (none: full).
+    pub volume: Option<f32>,
 }
 
 impl Settings {
+    pub fn volume(&self) -> f32 {
+        self.volume.unwrap_or(1.0).clamp(0.0, 1.0)
+    }
+
     pub fn seq_fps(&self) -> f64 {
         if self.seq_fps > 0.0 { self.seq_fps } else { 24.0 }
     }
@@ -51,9 +59,9 @@ fn file() -> Option<PathBuf> {
 
 impl Settings {
     pub fn load() -> Self {
-        // Tests and scripted runs use the defaults, not the user's settings.
+        // Tests and scripted runs use the defaults, not the user's settings (or a file given).
         #[cfg(debug_assertions)]
-        if std::env::var_os("DUO_SCRIPT").is_some() {
+        if std::env::var_os("DUO_SCRIPT").is_some() && std::env::var_os("DUO_SETTINGS_FILE").is_none() {
             return Self::default();
         }
         file()
@@ -64,7 +72,7 @@ impl Settings {
 
     pub fn save(&self) {
         #[cfg(debug_assertions)]
-        if std::env::var_os("DUO_SCRIPT").is_some() {
+        if std::env::var_os("DUO_SCRIPT").is_some() && std::env::var_os("DUO_SETTINGS_FILE").is_none() {
             return;
         }
         let Some(f) = file() else { return };

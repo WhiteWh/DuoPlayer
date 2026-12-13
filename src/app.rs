@@ -203,6 +203,9 @@ pub struct App {
     shown: [Option<u64>; 2],
     playing: bool,
     looping: bool,
+    /// The sound player, and which video is heard when both are shown.
+    audio: crate::audio::Audio,
+    audible: usize,
     /// Playhead on the shared timeline, seconds.
     t: f64,
     last_tick: Option<Instant>,
@@ -313,6 +316,7 @@ enum Action {
     Fit,
     Flip,
     Gray,
+    Mute,
 }
 
 impl App {
@@ -334,6 +338,8 @@ impl App {
             shown: [None, None],
             playing: false,
             looping: true,
+            audio: crate::audio::Audio::start(),
+            audible: 0,
             t: 0.0,
             last_tick: None,
             scrub_resume: None,
@@ -588,6 +594,10 @@ impl App {
             Action::Fit => self.view.fit(),
             Action::Flip => self.view.look.flip = !self.view.look.flip,
             Action::Gray => self.view.look.gray = !self.view.look.gray,
+            Action::Mute => {
+                self.settings.muted = !self.settings.muted;
+                self.settings.save();
+            }
         }
     }
 
@@ -706,6 +716,9 @@ impl App {
             }
             if i.consume_key(none, Key::G) {
                 actions.push(Action::Gray);
+            }
+            if i.consume_key(none, Key::M) {
+                actions.push(Action::Mute);
             }
             if i.consume_key(none, Key::Z) || i.consume_key(none, Key::Num0) {
                 actions.push(Action::Fit);
@@ -838,6 +851,7 @@ impl App {
         }
 
         self.update_ghosts(ctx);
+        self.update_audio(waiting);
         let loading = self.slots.iter().any(|s| s.video.as_ref().is_some_and(|v| v.info.is_none() && v.error.is_none()));
         if self.playing || waiting || loading {
             ctx.request_repaint();
@@ -1302,7 +1316,7 @@ impl App {
             p.galley(pos2(r.left(), y - cur.size().y / 2.0), cur, TEXT);
             p.galley(pos2(r.left() + cur_w, y - tot.size().y / 2.0 + 1.0), tot, TEXT_DIM);
 
-            let width = (ui.available_width() - 48.0 - 2.0 * 38.0).max(60.0);
+            let width = (ui.available_width() - 48.0 - 3.0 * 38.0).max(60.0);
             let spans: Vec<(f64, Color32)> = self
                 .slots
                 .iter()
@@ -1333,8 +1347,59 @@ impl App {
             if widgets::icon_toggle(ui, Icon::Gray, 34.0, self.view.look.gray, tr.gray_tip).clicked() {
                 self.apply(Action::Gray);
             }
+            self.sound_button(ui);
         });
         track
+    }
+
+    /// Sound on or off; the mouse wheel over it sets the volume.
+    fn sound_button(&mut self, ui: &mut Ui) {
+        let tr = self.tr();
+        let muted = self.settings.muted;
+        let volume = self.settings.volume();
+        let tip = if muted { tr.muted_tip.to_owned() } else { fill(tr.sound_tip, &[&((volume * 100.0).round() as i32)]) };
+        let resp = widgets::icon_toggle(ui, if muted { Icon::Muted } else { Icon::Sound }, 34.0, false, &tip);
+        // The volume as an arc under the speaker.
+        if !muted && volume < 0.999 {
+            let r = resp.rect;
+            let y = r.bottom() - 5.0;
+            let (x0, x1) = (r.left() + 8.0, r.right() - 8.0);
+            ui.painter().line_segment([pos2(x0, y), pos2(x1, y)], Stroke::new(2.0, BORDER));
+            ui.painter().line_segment([pos2(x0, y), pos2(x0 + (x1 - x0) * volume, y)], Stroke::new(2.0, ACCENT));
+        }
+        if resp.clicked() {
+            self.apply(Action::Mute);
+        }
+        if resp.hovered() {
+            let dy = ui.input(|i| i.smooth_scroll_delta.y);
+            if dy != 0.0 {
+                self.settings.volume = Some((volume + dy * 0.002).clamp(0.0, 1.0));
+                self.settings.muted = false;
+                self.settings.save();
+            }
+        }
+    }
+
+    /// The video heard: the one shown alone, else the chosen one.
+    fn heard(&self) -> usize {
+        if self.mode == ViewMode::Single { self.single } else { self.audible }
+    }
+
+    /// Tells the sound player where the video heard stands.
+    fn update_audio(&mut self, waiting: bool) {
+        let i = self.heard();
+        let slot = &self.slots[i];
+        let has_sound = slot.info().is_some_and(|info| info.has_audio);
+        let playing = self.playing && !waiting && self.scrub_resume.is_none() && has_sound && !self.settings.muted && self.t < slot.length();
+        self.audio.set(crate::audio::Target {
+            source: slot.source.clone().filter(|_| has_sound),
+            playing,
+            media: slot.media_time(self.t),
+            at: self.last_tick.unwrap_or_else(Instant::now),
+            rate: slot.speed,
+            end: slot.end,
+            volume: self.settings.volume(),
+        });
     }
 
     fn slot_cards(&mut self, ui: &mut Ui) {
@@ -1374,6 +1439,8 @@ impl App {
                 let mut close = false;
                 let versions = if self.shown[idx].is_some() { self.version_list() } else { Vec::new() };
                 let mut pick: Option<Option<u64>> = None;
+                let mut hear = false;
+                let heard = self.heard() == idx;
                 let card_w = ui.available_width();
                 ui.allocate_ui_with_layout(vec2(card_w, 28.0), Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
@@ -1406,6 +1473,15 @@ impl App {
                         if let Some(cur) = versions.iter().find(|v| v.5 == Some(idx)) {
                             pick = version_chip(ui, tr, idx, &cur.1, &versions);
                         }
+                        if slot.info().is_some_and(|i| i.has_audio) {
+                            // Which video is heard; a click on the other one switches.
+                            let both = self.mode != ViewMode::Single;
+                            let (r, resp) = ui.allocate_exact_size(vec2(20.0, 20.0), if both { Sense::click() } else { Sense::hover() });
+                            let c = if heard { color } else if resp.hovered() { TEXT } else { TEXT_DIM.gamma_multiply(0.6) };
+                            widgets::paint_icon(ui.painter(), r.center(), 7.0, Icon::Sound, c);
+                            hear = resp.clicked();
+                            resp.on_hover_text(if heard { tr.heard_tip } else { tr.hear_tip });
+                        }
                         if slot.video.is_some() {
                             if matches!(slot.source, Some(MediaSource::Region { .. })) {
                                 let (r, resp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
@@ -1418,6 +1494,9 @@ impl App {
                         }
                     });
                 });
+                if hear {
+                    self.audible = idx;
+                }
                 if open {
                     self.open_dialog(idx, &ctx);
                 }
