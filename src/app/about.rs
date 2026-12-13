@@ -269,10 +269,11 @@ impl App {
             .map_or_else(|| update::CLI_ASSET.to_owned(), |p| p.display().to_string());
         let folder = match &self.library.ws {
             Some(w) => format!(
-                "\nI'm reviewing a folder of clips: {}. Put new renders there (they show up in my list by themselves), \
-or add pairs to compare with `duo add before.mp4 after.mp4 --name \"...\"`. `duo items --text` lists the clips and \
-which ones I marked done; `duo comments --all --text` and `duo shots --all --out <folder>` cover every clip at once, \
-`--item ID` one clip.\n",
+                "\nI'm reviewing a folder of clips: {}. Put new renders there and they show up in my list by themselves; \
+a file named like an earlier one plus `_v2`, `_v3`... (walk.mp4 -> walk_v2.mp4) becomes that clip's next version, no \
+`duo version` needed. Add pairs to compare with `duo add before.mp4 after.mp4 --name \"...\"`. `duo items --text` lists \
+the clips and which ones I marked done; `duo comments --all --text` and `duo shots --all --out <folder>` cover every clip \
+at once, `--item ID` one clip.\n",
                 w.folder.display()
             ),
             None => String::new(),
@@ -282,14 +283,18 @@ which ones I marked done; `duo comments --all --text` and `duo shots --all --out
 (drawings and text notes, each tied to a range of frames of video A or B).\n\
 Use its command line tool to work with it: \"{duo}\" (run `\"{duo}\" help` for everything it can do).\n\
 \n\
-- `duo comments` prints the videos and my comments as JSON: frame ranges, text, shapes (coordinates are 0..1 of the frame).\n\
-- `duo shots --out <folder>` saves comments.json and a PNG of each commented frame with the comment drawn on it. Look at them.\n\
 - `duo wait --sent` waits until I press \"Send to agent\" in DuoPlayer, then you can read the comments.\n\
-- `duo reload` reopens the videos from disk after you render a new version (my comments stay).\n\
-- `duo comment --video A --frames 10-20 --text \"...\"` adds your own comment on the video for me to see.\n\
+- `duo comments --open` prints the videos and the comments still to fix as JSON: frame ranges, text, shapes \
+(coordinates are 0..1 of the frame), status, replies.\n\
+- `duo shots --open --out <folder>` saves comments.json and a PNG of each commented frame with the comment drawn on it. Look at them.\n\
+- Render the fix as a new file next to the old one (walk_v2.mp4, walk_v3.mp4...), then `duo version <file>`: \
+it is shown as B next to the previous version as A, so I can compare them. Comments stay on the version they were made on.\n\
+- `duo fixed <id>... --note \"what you changed\"` marks comments fixed; I accept them or open them again.\n\
+- `duo reply <id> \"...\"` answers a comment; `duo comment --video B --frames 10-20 --text \"...\"` adds your own.\n\
 \n\
-Go through my comments, fix the animation, render it again to the same file, run `duo reload`, \
-and reply with `duo comment` where something needs my attention.\n{folder}"
+Go through my open comments, fix the animation, add the new render as a version, mark what you fixed, \
+then wait for my next round.\n\
+(For an MCP client instead: `claude mcp add duoplayer -- \"{duo}\" mcp` gives the same as tools.)\n{folder}"
         )
     }
 }

@@ -413,6 +413,33 @@ impl Video {
     pub fn shown_frame(&self) -> Option<(f64, f64)> {
         self.shown.as_ref().map(|f| (f.pts, f.dur))
     }
+
+    /// The decoded frames next to the one on screen, nearest first: up to `n` before it and
+    /// `n` after it, as far as they follow each other without a gap.
+    pub fn neighbors(&self, n: usize) -> (Vec<Frame>, Vec<Frame>) {
+        let Some(shown) = &self.shown else { return (Vec::new(), Vec::new()) };
+        let st = self.shared.lock();
+        let k = key(shown.pts);
+        let mut before = Vec::new();
+        let mut edge = shown.pts;
+        for (_, f) in st.cache.frames.range(..k).rev().take(n) {
+            if edge - (f.pts + f.dur) > f.dur * 0.5 {
+                break;
+            }
+            edge = f.pts;
+            before.push(f.clone());
+        }
+        let mut after = Vec::new();
+        let mut edge = shown.pts + shown.dur;
+        for (_, f) in st.cache.frames.range(k + 1..).take(n) {
+            if f.pts - edge > f.dur * 0.5 {
+                break;
+            }
+            edge = f.pts + f.dur;
+            after.push(f.clone());
+        }
+        (before, after)
+    }
 }
 
 impl Drop for Video {

@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 
 use crate::decoder::{MediaSource, VideoInfo};
 use crate::export::{Input, Overlay};
-use crate::layers::{Layer, Tool};
+use crate::layers::{Layer, State, Tool};
 use crate::project::ProjectData;
 use crate::theme::SLOT_NAMES;
 use crate::workspace::Status;
@@ -93,6 +93,12 @@ pub enum Command {
     SetStatus(u64, Status, Sender<bool>),
     /// Add a clip of one or two videos to the review folder.
     AddItem { videos: Vec<PathBuf>, name: Option<String>, author: String, open: bool, reply: Sender<Result<u64, String>> },
+    /// Set a comment's state and/or answer it.
+    Resolve { id: u64, item: Option<u64>, state: Option<State>, note: Option<String>, author: String, reply: Sender<Result<(), String>> },
+    /// Add a version of the video (of a clip of the review folder); replies with its label.
+    AddVersion { item: Option<u64>, video: PathBuf, author: String, reply: Sender<Result<String, String>> },
+    /// Show two versions (labels or ids) as A and B.
+    ShowVersions { item: Option<u64>, a: Option<String>, b: Option<String>, reply: Sender<Result<(), String>> },
 }
 
 /// A clip of the review folder, as the API sees it.
@@ -152,52 +158,101 @@ pub fn tool_name(t: Tool) -> &'static str {
     }
 }
 
-/// The comments as agents read them; `infos` are the videos' details where known.
-pub fn comments_json(layers: &[Layer], infos: [Option<&VideoInfo>; 2], layer_n: &str) -> Vec<Value> {
-    layers
+/// One comment as agents read them: `video` is A or B when it is on screen, `info` that
+/// video's details when known, `version` the version it was made on.
+pub fn layer_json(l: &Layer, index: usize, info: Option<&VideoInfo>, layer_n: &str, video: Option<&str>, version: Option<&str>) -> Value {
+    let (w, h) = info.map_or((0.0, 0.0), |i| (i.width as f32, i.height as f32));
+    let marks: Vec<Value> = l
+        .marks
+        .iter()
+        .map(|m| {
+            let mut v = json!({
+                "type": tool_name(m.tool),
+                "color": hex(m.color),
+                "points": m.points.iter().map(|p| [round(p[0]), round(p[1])]).collect::<Vec<_>>(),
+            });
+            let o = v.as_object_mut().unwrap();
+            if info.is_some() {
+                o.insert("points_px".into(), m.points.iter().map(|p| [(p[0] * w).round(), (p[1] * h).round()]).collect::<Vec<_>>().into());
+            }
+            if m.tool == Tool::Text {
+                o.insert("text".into(), m.text.clone().into());
+                o.insert("size".into(), round(m.width).into());
+            } else {
+                o.insert("width".into(), round(m.width).into());
+            }
+            v
+        })
+        .collect();
+    let text: Vec<&str> = l.marks.iter().filter(|m| m.tool == Tool::Text).map(|m| m.text.as_str()).collect();
+    let name = if l.name.is_empty() { crate::i18n::fill(layer_n, &[&(index + 1)]) } else { l.name.clone() };
+    let replies: Vec<Value> = l.replies.iter().map(|r| json!({ "author": if r.author.is_empty() { "user" } else { r.author.as_str() }, "text": r.text })).collect();
+    let mut v = json!({
+        "id": l.id,
+        "video": video,
+        "name": name,
+        "author": if l.author.is_empty() { "user" } else { l.author.as_str() },
+        "status": l.state.name(),
+        "frames": [l.from, l.to],
+        "visible": l.visible,
+        "text": text.join("\n"),
+        "marks": marks,
+    });
+    if let Some(version) = version {
+        v["version"] = version.into();
+    }
+    if !replies.is_empty() {
+        v["replies"] = replies.into();
+    }
+    if let Some(info) = info {
+        v["time"] = json!([round(info.frame_time(l.from) as f32), round(info.frame_time(l.to) as f32)]);
+    }
+    v
+}
+
+/// The comments of a project as agents read them: those of the videos on screen (`infos`:
+/// their details where known), then those of the versions not on screen.
+pub fn comments_json(data: &ProjectData, infos: [Option<&VideoInfo>; 2], layer_n: &str) -> Vec<Value> {
+    let mut out: Vec<Value> = data
+        .layers
         .iter()
         .enumerate()
         .map(|(index, l)| {
-            let info = infos.get(l.slot).copied().flatten();
-            let (w, h) = info.map_or((0.0, 0.0), |i| (i.width as f32, i.height as f32));
-            let marks: Vec<Value> = l
-                .marks
-                .iter()
-                .map(|m| {
-                    let mut v = json!({
-                        "type": tool_name(m.tool),
-                        "color": hex(m.color),
-                        "points": m.points.iter().map(|p| [round(p[0]), round(p[1])]).collect::<Vec<_>>(),
-                    });
-                    let o = v.as_object_mut().unwrap();
-                    if info.is_some() {
-                        o.insert("points_px".into(), m.points.iter().map(|p| [(p[0] * w).round(), (p[1] * h).round()]).collect::<Vec<_>>().into());
-                    }
-                    if m.tool == Tool::Text {
-                        o.insert("text".into(), m.text.clone().into());
-                        o.insert("size".into(), round(m.width).into());
-                    } else {
-                        o.insert("width".into(), round(m.width).into());
-                    }
-                    v
-                })
-                .collect();
-            let text: Vec<&str> = l.marks.iter().filter(|m| m.tool == Tool::Text).map(|m| m.text.as_str()).collect();
-            let name = if l.name.is_empty() { crate::i18n::fill(layer_n, &[&(index + 1)]) } else { l.name.clone() };
-            let mut v = json!({
-                "id": l.id,
-                "video": SLOT_NAMES[l.slot.min(1)],
+            let slot = l.slot.min(1);
+            layer_json(l, index, infos[slot], layer_n, Some(SLOT_NAMES[slot]), data.shown_label(slot))
+        })
+        .collect();
+    for v in data.versions.iter().filter(|v| v.video.is_some()) {
+        for (index, l) in v.layers.iter().enumerate() {
+            out.push(layer_json(l, index, None, layer_n, None, Some(&v.label)));
+        }
+    }
+    out
+}
+
+/// The versions of a project, for agents.
+pub fn versions_json(data: &ProjectData) -> Vec<Value> {
+    data.versions
+        .iter()
+        .map(|v| {
+            let shown = data.shown.iter().position(|s| *s == Some(v.id));
+            let layers: Vec<&Layer> = match shown {
+                Some(i) => data.layers.iter().filter(|l| l.slot == i).collect(),
+                None => v.layers.iter().collect(),
+            };
+            let name = match shown {
+                Some(i) => data.slots[i].as_ref().map(|s| s.name.clone()),
+                None => v.video.as_ref().map(|s| s.name.clone()),
+            };
+            json!({
+                "id": v.id,
+                "label": v.label,
                 "name": name,
-                "author": if l.author.is_empty() { "user" } else { l.author.as_str() },
-                "frames": [l.from, l.to],
-                "visible": l.visible,
-                "text": text.join("\n"),
-                "marks": marks,
-            });
-            if let Some(info) = info {
-                v["time"] = json!([round(info.frame_time(l.from) as f32), round(info.frame_time(l.to) as f32)]);
-            }
-            v
+                "author": if v.author.is_empty() { Value::Null } else { v.author.clone().into() },
+                "shown": shown.map(|i| SLOT_NAMES[i]),
+                "comments": layers.len(),
+                "open": layers.iter().filter(|l| l.state == State::Open).count(),
+            })
         })
         .collect()
 }
@@ -581,6 +636,63 @@ impl Server {
                     Err(_) => Response::error(503, "the app did not answer"),
                 }
             }
+            ("POST", p) if p.starts_with("/v1/comments/") => {
+                let Ok(id) = p["/v1/comments/".len()..].parse() else { return Response::error(400, "bad id") };
+                let state = match body["status"].as_str() {
+                    Some(s) => match State::parse(s) {
+                        Some(s) => Some(s),
+                        None => return Response::error(400, "status: open, fixed or accepted"),
+                    },
+                    None => None,
+                };
+                let note = body["note"].as_str().or(body["reply"].as_str()).map(str::to_owned).filter(|n| !n.trim().is_empty());
+                if state.is_none() && note.is_none() {
+                    return Response::error(400, "give {\"status\": \"fixed\" | \"open\" | \"accepted\"} and/or {\"note\": TEXT}");
+                }
+                let item = body["item"].as_u64().or_else(|| q("item").and_then(|v| v.parse().ok()));
+                let author = body["author"].as_str().filter(|a| !a.trim().is_empty()).unwrap_or("agent").to_owned();
+                let (tx, rx) = channel();
+                self.send(Command::Resolve { id, item, state, note, author, reply: tx });
+                match rx.recv_timeout(Duration::from_secs(5)) {
+                    Ok(Ok(())) => Response::json(200, &json!({ "ok": true })),
+                    Ok(Err(e)) => Response::error(404, e),
+                    Err(_) => Response::error(503, "the app did not answer"),
+                }
+            }
+            ("POST", "/v1/versions") => {
+                let Some(video) = body["video"].as_str().map(PathBuf::from) else {
+                    return Response::error(400, "give {\"video\": PATH}: the new render; and \"item\": ID for a clip not on screen");
+                };
+                if !video.is_file() {
+                    return Response::error(404, format!("no such file: {}", video.display()));
+                }
+                let author = body["author"].as_str().filter(|a| !a.trim().is_empty()).unwrap_or("agent").to_owned();
+                let (tx, rx) = channel();
+                self.send(Command::AddVersion { item: body["item"].as_u64(), video, author, reply: tx });
+                match rx.recv_timeout(Duration::from_secs(5)) {
+                    Ok(Ok(label)) => Response::json(200, &json!({ "ok": true, "version": label })),
+                    Ok(Err(e)) => Response::error(409, e),
+                    Err(_) => Response::error(503, "the app did not answer"),
+                }
+            }
+            ("POST", "/v1/versions/show") => {
+                let label = |k: &str| match &body[k] {
+                    Value::String(s) => Some(s.clone()),
+                    Value::Number(n) => Some(n.to_string()),
+                    _ => None,
+                };
+                let (a, b) = (label("a"), label("b"));
+                if a.is_none() && b.is_none() {
+                    return Response::error(400, "give {\"a\": \"v2\", \"b\": \"v3\"} (labels or ids)");
+                }
+                let (tx, rx) = channel();
+                self.send(Command::ShowVersions { item: body["item"].as_u64(), a, b, reply: tx });
+                match rx.recv_timeout(Duration::from_secs(5)) {
+                    Ok(Ok(())) => Response::json(200, &json!({ "ok": true })),
+                    Ok(Err(e)) => Response::error(409, e),
+                    Err(_) => Response::error(503, "the app did not answer"),
+                }
+            }
             ("DELETE", p) if p.starts_with("/v1/comments/") => {
                 let Ok(id) = p["/v1/comments/".len()..].parse() else { return Response::error(400, "bad id") };
                 let item = q("item").and_then(|v| v.parse().ok());
@@ -665,7 +777,11 @@ impl Server {
     fn item_json(&self, it: &SharedItem, current: bool, live: &Value, layer_n: &str) -> Value {
         let head = Self::item_head(it, current);
         if current {
-            return json!({ "item": head, "videos": live["videos"], "comments": live["comments"] });
+            let mut v = json!({ "item": head, "videos": live["videos"], "comments": live["comments"] });
+            if live["versions"].as_array().is_some_and(|a| !a.is_empty()) {
+                v["versions"] = live["versions"].clone();
+            }
+            return v;
         }
         let Some((data, sources)) = item_view(it) else {
             return json!({ "item": head, "videos": [], "comments": [], "error": "its project could not be read" });
@@ -679,6 +795,9 @@ impl Server {
                 if let Some(s) = &sources[i] {
                     source_json(o, s);
                 }
+                if let Some(l) = data.shown_label(i) {
+                    o.insert("version".into(), l.into());
+                }
                 if let Some(info) = &infos[i] {
                     o.insert("width".into(), info.width.into());
                     o.insert("height".into(), info.height.into());
@@ -690,8 +809,12 @@ impl Server {
                 Some(v)
             })
             .collect();
-        let comments = comments_json(&data.layers, [infos[0].as_ref(), infos[1].as_ref()], layer_n);
-        json!({ "item": head, "videos": videos, "comments": comments })
+        let comments = comments_json(&data, [infos[0].as_ref(), infos[1].as_ref()], layer_n);
+        let mut v = json!({ "item": head, "videos": videos, "comments": comments });
+        if !data.versions.is_empty() {
+            v["versions"] = versions_json(&data).into();
+        }
+        v
     }
 
     fn folder(&self) -> Option<(SharedFolder, Value, &'static str, u64, u64)> {
@@ -727,10 +850,14 @@ impl Server {
                 let current = f.current == Some(it.id);
                 let mut v = Self::item_head(it, current);
                 let view = if current { None } else { item_view(it) };
-                let comments = match (&view, current) {
-                    (_, true) => live["comments"].as_array().map_or(0, |a| a.len()),
-                    (Some((d, _)), _) => d.layers.len(),
-                    (None, _) => 0,
+                let (comments, open, versions) = match (&view, current) {
+                    (_, true) => {
+                        let c = live["comments"].as_array().cloned().unwrap_or_default();
+                        let open = c.iter().filter(|c| c["status"] == "open").count();
+                        (c.len(), open, live["versions"].as_array().map_or(0, |a| a.len()))
+                    }
+                    (Some((d, _)), _) => (d.all_layers().count(), d.all_layers().filter(|l| l.state == State::Open).count(), d.versions.len()),
+                    (None, _) => (0, 0, 0),
                 };
                 let videos: Vec<Value> = match &view {
                     Some((d, sources)) => (0..2)
@@ -747,6 +874,10 @@ impl Server {
                     None => Vec::new(),
                 };
                 v["comments"] = comments.into();
+                v["open"] = open.into();
+                if versions > 0 {
+                    v["versions"] = versions.into();
+                }
                 v["videos"] = videos.into();
                 v
             })
@@ -861,6 +992,9 @@ fn endpoints() -> Value {
             "GET /v1/shot?video=A&frame=N[&layers=all|none][&height=H]": "PNG of any frame",
             "POST /v1/comments": "add a comment: {video, frames:[from,to] | frame, text, at:[x,y], color:'#rrggbb', size, name, marks:[{type, points, color, width, text}]}",
             "DELETE /v1/comments/ID": "remove a comment",
+            "POST /v1/comments/ID": "{status: fixed|open|accepted, note: TEXT, author}: say a remark is fixed (and how), or answer it",
+            "POST /v1/versions": "{video: PATH, item, author}: add a new render as a version: shown as B next to the version before it as A",
+            "POST /v1/versions/show": "{a: LABEL, b: LABEL, item}: which two versions to compare (labels like v2, or ids)",
             "POST /v1/open": "{files: [a, b]}: open videos or a .duo project",
             "POST /v1/reload": "reopen the videos from disk (after rendering a new version), keeping comments and trims",
             "POST /v1/seek": "{video, frame | time}",
@@ -872,7 +1006,9 @@ fn endpoints() -> Value {
             "POST /v1/items/ID": "{status: new|seen|done}",
             "GET /v1/comments?item=ID|all": "the comments of one clip of the review folder, or of all of them",
             "GET /v1/shot?item=ID&...": "a frame of a clip that is not on screen (with comment=, video=, frame= as above)",
-            "item": "POST /v1/comments and DELETE /v1/comments/ID also take an item (a clip not on screen)"
+            "item": "POST /v1/comments and DELETE /v1/comments/ID also take an item (a clip not on screen)",
+            "status": "each comment has a status: open (to fix), fixed (by you; the person checks it), accepted (checked); and replies",
+            "versions": "files named NAME_v2, NAME_v3... in a review folder are versions of NAME; comments carry the version they were made on"
         }
     })
 }

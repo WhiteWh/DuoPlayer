@@ -10,6 +10,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+#[path = "../duo_mcp.rs"]
+mod mcp;
+
 const HELP: &str = r#"duo - talk to a running DuoPlayer: read the user's comments on a video, with
 screenshots, and reply. Made for AI agents polishing animations together with a person.
 
@@ -18,10 +21,11 @@ USAGE
 
 READ
   status                         the app and the open videos (JSON)
-  comments [--text]              the videos and every comment: video A/B, frame range, time,
-                                 text, shapes. Points are fractions of the frame ([0,0] top left,
-                                 [1,1] bottom right); points_px are pixels of the video
-  shots [--out DIR] [--ends] [--clean] [--height H]
+  comments [--text] [--open]     the videos and every comment: video A/B, version, status,
+                                 frame range, time, text, shapes, replies. Points are fractions
+                                 of the frame ([0,0] top left, [1,1] bottom right); points_px are
+                                 pixels of the video. --open: only the ones still to fix
+  shots [--out DIR] [--ends] [--clean] [--open] [--height H]
                                  saves DIR/comments.json and, for each comment, a PNG of the
                                  frame it starts on with the comment drawn (--ends: also the frame
                                  it ends on; --clean: also the frame without drawings).
@@ -29,6 +33,18 @@ READ
   shot --comment ID [--end] [--layers only|all|none] [--height H] [--out FILE]
   shot --video A|B --frame N [--layers all|none] [--height H] [--out FILE]
                                  one frame as PNG (default FILE: shot.png)
+
+COMMENT STATUS (each comment is open: to fix; fixed: by you, the person checks; accepted)
+  fixed ID [ID...] [--note TEXT] says you fixed them, and how; the person accepts or reopens
+  reply ID TEXT                  answers a comment without changing its status
+  reopen ID... | accept ID...    sets the status back to open, or to accepted
+
+VERSIONS (renders of the same shot; any two are compared as A and B)
+  version VIDEO [--item N]       adds a new render as the next version: shown as B next to the
+                                 version before it as A; comments stay on their version.
+                                 In a review folder, a file named NAME_v2.mp4, NAME_v3.mp4...
+                                 next to NAME.mp4 / NAME_v1.mp4 is added by itself
+  compare V1 V2 [--item N]       shows two versions, e.g. duo compare v2 v4
 
 REVIEW FOLDERS (a folder of clips the person goes through and comments one by one)
   open FOLDER                    opens a folder to review: its videos and .duo projects are the
@@ -38,9 +54,9 @@ REVIEW FOLDERS (a folder of clips the person goes through and comments one by on
                                  adds a clip of one or two videos (A, B: e.g. before / after)
   item ID [--status new|seen|done]
                                  shows that clip to the person, or sets its status
-  --item ID                      comments, shots, shot, comment and delete work on that clip
-                                 instead of the one on screen; comments and shots take --all
-                                 for every clip (shots: a subfolder per clip)
+  --item ID                      comments, shots, shot, comment, delete, fixed, reply, version
+                                 work on that clip instead of the one on screen; comments and
+                                 shots take --all for every clip (shots: a subfolder per clip)
 
 WAIT FOR THE USER
   wait --sent [--timeout S]      until the user presses "Send to agent" in DuoPlayer
@@ -62,15 +78,19 @@ REPLY AND CONTROL
   play | pause
   api METHOD PATH [JSON]         any API call, e.g.: duo api GET /v1
 
+MCP
+  mcp                            serves all of this as MCP tools over stdio, e.g.:
+                                 claude mcp add duoplayer -- "C:\path\to\duo.exe" mcp
+
 OPTIONS
   --port P --token T             connect here instead of reading %APPDATA%\DuoPlayer\api.json
 
 TYPICAL LOOP
   duo wait --sent                # the person reviews and presses "Send to agent"
-  duo shots --out review         # read review/comments.json, look at the PNGs
-  ... fix the animation, render it to the same file ...
-  duo reload                     # the person sees the new version
-  duo comment --video A --frames 40-60 --text "Eased the landing, check frames 40-60"
+  duo shots --open --out review  # read review/comments.json, look at the PNGs
+  ... fix the animation, render it next to the old one as walk_v2.mp4 ...
+  duo version walk_v2.mp4        # (not needed in a review folder) shown as B, the old one as A
+  duo fixed 3 5 --note "Eased the landing, frames 40-60"
 
 Exit codes: 0 done, 1 error, 2 DuoPlayer is not running or does not let agents connect.
 "#;
@@ -92,27 +112,32 @@ fn info_file() -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os("APPDATA")?).join("DuoPlayer").join("api.json"))
 }
 
+const NOT_RUNNING: &str = "DuoPlayer is not running (start it), or agents are turned off in its Help menu";
+
 impl Conn {
     fn find(args: &mut Args) -> Conn {
         let port = args.opt("--port").and_then(|p| p.parse().ok());
         let token = args.opt("--token");
+        Conn::locate(port, token).unwrap_or_else(|e| fail(2, e))
+    }
+
+    /// Where the app listens: given, or read from its api.json.
+    fn locate(port: Option<u16>, token: Option<String>) -> Result<Conn, String> {
         if let (Some(port), Some(token)) = (port, token.clone()) {
-            return Conn { port, token };
+            return Ok(Conn { port, token });
         }
-        let not_running = "DuoPlayer is not running (start it), or agents are turned off in its Help menu";
-        let file = info_file().unwrap_or_else(|| fail(2, not_running));
-        let info: Value = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_else(|| fail(2, not_running));
-        Conn {
-            port: port.or(info["port"].as_u64().map(|p| p as u16)).unwrap_or_else(|| fail(2, not_running)),
+        let file = info_file().ok_or(NOT_RUNNING)?;
+        let info: Value = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).ok_or(NOT_RUNNING)?;
+        Ok(Conn {
+            port: port.or(info["port"].as_u64().map(|p| p as u16)).ok_or(NOT_RUNNING)?,
             token: token.or(info["token"].as_str().map(str::to_owned)).unwrap_or_default(),
-        }
+        })
     }
 
     /// Makes a request; returns the status and the body.
-    fn call(&self, method: &str, path: &str, body: Option<&Value>, timeout: Duration) -> (u16, Vec<u8>) {
+    fn request(&self, method: &str, path: &str, body: Option<&Value>, timeout: Duration) -> Result<(u16, Vec<u8>), String> {
         let addr = ([127, 0, 0, 1], self.port).into();
-        let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
-            .unwrap_or_else(|_| fail(2, "DuoPlayer is not running (start it), or agents are turned off in its Help menu"));
+        let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).map_err(|_| NOT_RUNNING.to_owned())?;
         let _ = s.set_read_timeout(Some(timeout));
         let body = body.map(|b| serde_json::to_vec(b).unwrap()).unwrap_or_default();
         let head = format!(
@@ -121,12 +146,32 @@ impl Conn {
             self.token,
             body.len()
         );
-        s.write_all(head.as_bytes()).and_then(|_| s.write_all(&body)).unwrap_or_else(|e| fail(1, e));
+        s.write_all(head.as_bytes()).and_then(|_| s.write_all(&body)).map_err(|e| e.to_string())?;
         let mut out = Vec::new();
-        s.read_to_end(&mut out).unwrap_or_else(|e| fail(1, format!("no answer: {e}")));
-        let split = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or_else(|| fail(1, "bad answer"));
+        s.read_to_end(&mut out).map_err(|e| format!("no answer: {e}"))?;
+        let split = out.windows(4).position(|w| w == b"\r\n\r\n").ok_or("bad answer")?;
         let status = String::from_utf8_lossy(&out[..split]).split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
-        (status, out[split + 4..].to_vec())
+        Ok((status, out[split + 4..].to_vec()))
+    }
+
+    /// A JSON answer, or the error it gives (with the exit code it means).
+    fn try_json(&self, method: &str, path: &str, body: Option<&Value>, timeout: Duration) -> Result<Value, (i32, String)> {
+        let (status, bytes) = self.request(method, path, body, timeout).map_err(|e| (if e == NOT_RUNNING { 2 } else { 1 }, e))?;
+        let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        if status != 200 {
+            let code = if status == 401 || status == 403 { 2 } else { 1 };
+            return Err((code, v["error"].as_str().map_or_else(|| format!("HTTP {status}"), str::to_owned)));
+        }
+        Ok(v)
+    }
+
+    fn try_png(&self, path: &str) -> Result<Vec<u8>, String> {
+        let (status, bytes) = self.request("GET", path, None, Duration::from_secs(60))?;
+        if status != 200 {
+            let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            return Err(v["error"].as_str().map_or_else(|| format!("HTTP {status}"), str::to_owned));
+        }
+        Ok(bytes)
     }
 
     fn json(&self, method: &str, path: &str, body: Option<&Value>) -> Value {
@@ -134,21 +179,11 @@ impl Conn {
     }
 
     fn json_timeout(&self, method: &str, path: &str, body: Option<&Value>, timeout: Duration) -> Value {
-        let (status, bytes) = self.call(method, path, body, timeout);
-        let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-        if status != 200 {
-            let code = if status == 401 || status == 403 { 2 } else { 1 };
-            fail(code, v["error"].as_str().map_or_else(|| format!("HTTP {status}"), str::to_owned));
-        }
-        v
+        self.try_json(method, path, body, timeout).unwrap_or_else(|(code, e)| fail(code, e))
     }
 
     fn png(&self, path: &str, out: &Path) {
-        let (status, bytes) = self.call("GET", path, None, Duration::from_secs(60));
-        if status != 200 {
-            let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-            fail(1, v["error"].as_str().map_or_else(|| format!("HTTP {status}"), str::to_owned));
-        }
+        let bytes = self.try_png(path).unwrap_or_else(|e| fail(1, e));
         if let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
             let _ = std::fs::create_dir_all(dir);
         }
@@ -220,6 +255,13 @@ fn main() {
         print!("{HELP}");
         return;
     }
+    if cmd == "mcp" {
+        let port = args.opt("--port").and_then(|p| p.parse().ok());
+        let token = args.opt("--token");
+        args.done();
+        mcp::serve(port, token);
+        return;
+    }
     let conn = Conn::find(&mut args);
     match cmd.as_str() {
         "status" => {
@@ -228,9 +270,13 @@ fn main() {
         }
         "comments" => {
             let text = args.flag("--text");
+            let open = args.flag("--open");
             let item = item_arg(&mut args);
             args.done();
-            let v = conn.json("GET", &comments_path(&item), None);
+            let mut v = conn.json("GET", &comments_path(&item), None);
+            if open {
+                only_open(&mut v);
+            }
             match (text, v["items"].as_array()) {
                 (true, Some(items)) => {
                     for (i, it) in items.iter().enumerate() {
@@ -259,12 +305,14 @@ fn main() {
             for it in v["items"].as_array().into_iter().flatten() {
                 let videos: Vec<&str> = it["videos"].as_array().into_iter().flatten().filter_map(|x| x["name"].as_str()).collect();
                 println!(
-                    "{} #{} [{}] {} - {} comments ({}){}",
+                    "{} #{} [{}] {} - {} comments, {} open{} ({}){}",
                     if it["current"] == true { ">" } else { " " },
                     it["id"],
                     it["status"].as_str().unwrap_or("?"),
                     it["name"].as_str().unwrap_or(""),
                     it["comments"],
+                    it["open"],
+                    it["versions"].as_u64().map(|n| format!(", {n} versions")).unwrap_or_default(),
                     videos.join(" | "),
                     it["added_by"].as_str().map(|a| format!(" from {a}")).unwrap_or_default()
                 );
@@ -383,6 +431,67 @@ fn main() {
             args.done();
             print(&conn.json("POST", "/v1/comments", Some(&body)));
         }
+        "fixed" | "reopen" | "accept" | "reply" => {
+            let item = args.num::<u64>("--item");
+            let author = args.opt("--author");
+            let mut note = args.opt("--note");
+            let mut rest = args.rest();
+            if cmd == "reply" {
+                if rest.len() < 2 {
+                    fail(1, "duo reply ID TEXT [--item N]");
+                }
+                note = Some(rest.split_off(1).join(" "));
+            }
+            if rest.is_empty() {
+                fail(1, format!("duo {cmd} ID [ID...] [--note TEXT] [--item N]"));
+            }
+            let mut body = json!({});
+            match cmd.as_str() {
+                "fixed" => body["status"] = "fixed".into(),
+                "reopen" => body["status"] = "open".into(),
+                "accept" => body["status"] = "accepted".into(),
+                _ => {}
+            }
+            if let Some(n) = note {
+                body["note"] = n.replace("\\n", "\n").into();
+            }
+            if let Some(i) = item {
+                body["item"] = i.into();
+            }
+            if let Some(a) = author {
+                body["author"] = a.into();
+            }
+            for id in &rest {
+                let id: u64 = id.parse().unwrap_or_else(|_| fail(1, format!("not a comment id: {id}")));
+                conn.json("POST", &format!("/v1/comments/{id}"), Some(&body));
+            }
+            print(&json!({ "ok": true, "comments": rest }));
+        }
+        "version" => {
+            let item = args.num::<u64>("--item");
+            let author = args.opt("--author");
+            let rest = args.rest();
+            let [video] = rest.as_slice() else { fail(1, "duo version VIDEO [--item N] [--author NAME]") };
+            let video = std::path::absolute(video).map(|p| p.display().to_string()).unwrap_or_else(|_| video.clone());
+            let mut body = json!({ "video": video });
+            if let Some(i) = item {
+                body["item"] = i.into();
+            }
+            if let Some(a) = author {
+                body["author"] = a.into();
+            }
+            print(&conn.json("POST", "/v1/versions", Some(&body)));
+        }
+        "compare" => {
+            let item = args.num::<u64>("--item");
+            let rest = args.rest();
+            let [a, b] = rest.as_slice() else { fail(1, "duo compare VERSION_A VERSION_B [--item N]   e.g. duo compare v2 v3") };
+            let mut body = json!({ "a": a, "b": b });
+            if let Some(i) = item {
+                body["item"] = i.into();
+            }
+            print(&conn.json("POST", "/v1/versions/show", Some(&body)));
+        }
         "delete" => {
             let item = args.opt("--item");
             let id = args.rest();
@@ -454,12 +563,16 @@ fn shots(conn: &Conn, args: &mut Args) {
     let dir = PathBuf::from(args.opt("--out").unwrap_or_else(|| "duo-shots".into()));
     let ends = args.flag("--ends");
     let clean = args.flag("--clean");
+    let open = args.flag("--open");
     let height = args.opt("--height");
     let item = item_arg(args);
     args.done();
     let dir = std::path::absolute(&dir).unwrap_or(dir);
     std::fs::create_dir_all(&dir).unwrap_or_else(|e| fail(1, format!("{}: {e}", dir.display())));
     let mut v = conn.json("GET", &comments_path(&item), None);
+    if open {
+        only_open(&mut v);
+    }
     if item.as_deref() == Some("all") {
         // A subfolder per clip that has comments.
         for it in v["items"].as_array_mut().into_iter().flatten() {
@@ -493,7 +606,8 @@ fn item_shots(conn: &Conn, v: &mut Value, dir: &Path, item: Option<u64>, ends: b
         }
     };
     for c in v["comments"].as_array_mut().into_iter().flatten() {
-        let video = c["video"].as_str().unwrap_or("A").to_owned();
+        // A comment on a version not on screen has no video to take a shot of.
+        let Some(video) = c["video"].as_str().map(str::to_owned) else { continue };
         if !loaded.contains(&video) {
             continue;
         }
@@ -518,6 +632,19 @@ fn item_shots(conn: &Conn, v: &mut Value, dir: &Path, item: Option<u64>, ends: b
     }
 }
 
+/// Keeps the comments still to fix.
+fn only_open(v: &mut Value) {
+    let keep = |c: &mut Value| {
+        if let Some(a) = c["comments"].as_array_mut() {
+            a.retain(|x| x["status"] == "open");
+        }
+    };
+    match v["items"].as_array_mut() {
+        Some(items) => items.iter_mut().for_each(keep),
+        None => keep(v),
+    }
+}
+
 fn print_text(v: &Value) {
     if let Some(it) = v.get("item").filter(|i| i.is_object()) {
         println!("Item #{} {} [{}]", it["id"], it["name"].as_str().unwrap_or(""), it["status"].as_str().unwrap_or("?"));
@@ -529,8 +656,9 @@ fn print_text(v: &Value) {
             continue;
         }
         println!(
-            "Video {}: {} ({}x{}, {} fps, {} frames)",
+            "Video {}{}: {} ({}x{}, {} fps, {} frames)",
             video["id"].as_str().unwrap_or("?"),
+            video["version"].as_str().map(|v| format!(" ({v})")).unwrap_or_default(),
             video["name"].as_str().unwrap_or(""),
             video["width"],
             video["height"],
@@ -538,16 +666,32 @@ fn print_text(v: &Value) {
             video["frames"]
         );
     }
+    let versions: Vec<String> = v["versions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|x| format!("{}{}", x["label"].as_str().unwrap_or("?"), x["shown"].as_str().map(|s| format!(" (in {s})")).unwrap_or_default()))
+        .collect();
+    if !versions.is_empty() {
+        println!("Versions: {}", versions.join(", "));
+    }
     let comments = v["comments"].as_array().cloned().unwrap_or_default();
     if comments.is_empty() {
         println!("No comments.");
     }
     for c in comments {
         let kinds: Vec<&str> = c["marks"].as_array().into_iter().flatten().filter_map(|m| m["type"].as_str()).collect();
+        let video = match (c["video"].as_str(), c["version"].as_str()) {
+            (Some(v), Some(l)) => format!("{v} ({l})"),
+            (Some(v), None) => v.to_owned(),
+            (None, Some(l)) => format!("{l}, not shown"),
+            (None, None) => "?".to_owned(),
+        };
         println!(
-            "#{} {} frames {}-{} by {}: {}{}",
+            "#{} [{}] {} frames {}-{} by {}: {}{}",
             c["id"],
-            c["video"].as_str().unwrap_or("?"),
+            c["status"].as_str().unwrap_or("open"),
+            video,
             c["frames"][0],
             c["frames"][1],
             c["author"].as_str().unwrap_or("user"),
@@ -558,6 +702,9 @@ fn print_text(v: &Value) {
             for line in t.lines() {
                 println!("    {line}");
             }
+        }
+        for r in c["replies"].as_array().into_iter().flatten() {
+            println!("    > {}: {}", r["author"].as_str().unwrap_or("?"), r["text"].as_str().unwrap_or(""));
         }
     }
 }

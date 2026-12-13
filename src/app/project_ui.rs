@@ -181,8 +181,7 @@ impl App {
             return;
         }
         let snapshot = self.snapshot();
-        let sources = snapshot.sources.clone();
-        let job = SaveJob::start(target, embed, self.project_data(), sources, self.project.path.clone());
+        let job = SaveJob::start(target, embed, self.project_data(), self.all_sources(), self.project.path.clone());
         self.project.job = Some(Job { job, started: Instant::now(), snapshot, then });
     }
 
@@ -250,14 +249,18 @@ impl App {
     fn finish_save(&mut self, saved: Saved, snapshot: Snapshot, then: Option<After>, released: [bool; 2], ctx: &egui::Context) {
         // Videos now come from where the save put them (inside the new file, or extracted).
         for i in 0..2 {
-            let new = saved.sources[i].clone();
+            let new = saved.sources.get(i).cloned().flatten();
             if (new != self.slots[i].source || released[i]) && self.slots[i].source.is_some() {
                 if let Some(src) = new {
                     self.reopen(i, src, ctx);
                 }
             }
         }
-        self.project.saved = Some(Snapshot { data: snapshot.data, sources: saved.sources.clone() });
+        if saved.sources.len() == 2 + self.pool.len() {
+            self.pool = saved.sources[2..].to_vec();
+        }
+        let slots = [saved.sources.first().cloned().flatten(), saved.sources.get(1).cloned().flatten()];
+        self.project.saved = Some(Snapshot { data: snapshot.data, sources: slots, pool: self.pool.clone() });
         self.project.embedded = saved.embed;
         self.settings.embed = saved.embed;
         self.settings.add_recent(&saved.target);
@@ -381,9 +384,12 @@ impl App {
 
     fn save_dialog(&mut self, ctx: &egui::Context) {
         let tr = self.tr();
+        if self.project.dialog.is_none() {
+            return;
+        }
+        let size: u64 = self.all_sources().iter().flatten().map(project::source_size).sum();
         let Some(dialog) = &mut self.project.dialog else { return };
         let mut embed = dialog.embed;
-        let size: u64 = self.slots.iter().filter_map(|s| s.source.as_ref()).map(project::source_size).sum();
         let embedded: Vec<&str> = (0..2)
             .filter(|&i| matches!(self.slots[i].source, Some(MediaSource::Region { .. })))
             .map(|i| SLOT_NAMES[i])

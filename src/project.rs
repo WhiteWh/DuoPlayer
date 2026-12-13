@@ -67,6 +67,37 @@ fn one() -> f64 {
     1.0
 }
 
+/// How the overlay view combines the two videos.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Blend {
+    /// B over A, see-through.
+    #[default]
+    Opacity,
+    /// A on one side of a line, B on the other.
+    Wipe,
+    /// Where the pictures differ, brighter the more they do.
+    Difference,
+}
+
+/// One video of a project's versions: renders of the same shot, or any videos to compare.
+/// Any two of them are shown, as A and B.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Version {
+    pub id: u64,
+    /// Short name: "v3", or the file name.
+    pub label: String,
+    /// Who added it, when not the user (an agent's name).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub author: String,
+    /// A version not on screen: the video and its comments. One on screen (named in `shown`)
+    /// has them in the project's `slots` and `layers` instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video: Option<SlotData>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layers: Vec<Layer>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ProjectData {
     pub app: String,
@@ -80,15 +111,194 @@ pub struct ProjectData {
     pub single: usize,
     #[serde(default)]
     pub layers: Vec<Layer>,
+    /// The overlay view: how it combines the videos, and where the wipe line is (0..1).
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub blend: Blend,
+    #[serde(default = "half", skip_serializing_if = "is_half")]
+    pub wipe: f32,
+    /// Every version of the video, oldest first, once there are versions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub versions: Vec<Version>,
+    /// The versions shown as A and B.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub shown: [Option<u64>; 2],
 }
 
 fn is_zero(v: &usize) -> bool {
     *v == 0
 }
 
+fn is_default<T: Default + PartialEq>(v: &T) -> bool {
+    *v == T::default()
+}
+
+fn half() -> f32 {
+    0.5
+}
+
+fn is_half(v: &f32) -> bool {
+    *v == 0.5
+}
+
 impl ProjectData {
     pub fn new(mode: ViewMode, opacity: f32, looping: bool, slots: [Option<SlotData>; 2], layers: Vec<Layer>) -> Self {
-        Self { app: APP.into(), version: VERSION, mode, opacity, looping, slots, single: 0, layers }
+        Self {
+            app: APP.into(),
+            version: VERSION,
+            mode,
+            opacity,
+            looping,
+            slots,
+            single: 0,
+            layers,
+            blend: Blend::Opacity,
+            wipe: 0.5,
+            versions: Vec::new(),
+            shown: [None, None],
+        }
+    }
+
+    /// Every video's description: A, B, then each version that is not on screen (None for
+    /// the ones that are).
+    pub fn videos(&self) -> impl Iterator<Item = Option<&SlotData>> {
+        self.slots.iter().map(Option::as_ref).chain(self.versions.iter().map(|v| v.video.as_ref()))
+    }
+
+    pub fn videos_mut(&mut self) -> impl Iterator<Item = Option<&mut SlotData>> {
+        self.slots.iter_mut().map(Option::as_mut).chain(self.versions.iter_mut().map(|v| v.video.as_mut()))
+    }
+
+    /// The comments of every version.
+    pub fn all_layers(&self) -> impl Iterator<Item = &Layer> {
+        self.layers.iter().chain(self.versions.iter().flat_map(|v| v.layers.iter()))
+    }
+
+    /// The label of the version a slot shows.
+    pub fn shown_label(&self, slot: usize) -> Option<&str> {
+        let id = self.shown.get(slot).copied().flatten()?;
+        self.versions.iter().find(|v| v.id == id).map(|v| v.label.as_str())
+    }
+}
+
+impl ProjectData {
+    /// Takes the video on screen in `slot` back into its version (with its comments).
+    fn stash(&mut self, slot: usize) {
+        let Some(id) = self.shown[slot].take() else { return };
+        let layers: Vec<Layer> = self.layers.iter().filter(|l| l.slot == slot).cloned().collect();
+        self.layers.retain(|l| l.slot != slot);
+        let video = self.slots[slot].take();
+        if let Some(v) = self.versions.iter_mut().find(|v| v.id == id) {
+            v.video = video;
+            v.layers = layers;
+        }
+    }
+
+    /// Shows the versions `want` as A and B (None: nothing there).
+    pub fn show(&mut self, want: [Option<u64>; 2]) {
+        for i in 0..2 {
+            if self.shown[i] != want[i] {
+                self.stash(i);
+            }
+        }
+        for i in 0..2 {
+            let Some(id) = want[i].filter(|_| self.shown[i].is_none()) else { continue };
+            let Some(v) = self.versions.iter_mut().find(|v| v.id == id) else { continue };
+            self.slots[i] = v.video.take();
+            for mut l in std::mem::take(&mut v.layers) {
+                l.slot = i;
+                self.layers.push(l);
+            }
+            self.shown[i] = Some(id);
+        }
+    }
+
+    /// The first time a version is added: the videos on screen become versions.
+    fn ensure_versions(&mut self) {
+        if !self.versions.is_empty() {
+            return;
+        }
+        for i in 0..2 {
+            let Some(s) = &self.slots[i] else { continue };
+            let id = self.versions.len() as u64 + 1;
+            let label = version_label(Path::new(&s.name), &self.labels());
+            self.versions.push(Version { id, label, author: String::new(), video: None, layers: Vec::new() });
+            self.shown[i] = Some(id);
+        }
+    }
+
+    /// Adds a version and shows it as B, next to the one before it as A.
+    pub fn add_version(&mut self, video: SlotData, author: &str) -> u64 {
+        self.ensure_versions();
+        let id = self.versions.iter().map(|v| v.id).max().unwrap_or(0) + 1;
+        let name = video.name.clone();
+        let names: Vec<(u64, String)> = self
+            .versions
+            .iter()
+            .map(|v| {
+                let shown = self.shown.iter().position(|s| *s == Some(v.id));
+                let name = match shown {
+                    Some(i) => self.slots[i].as_ref().map(|s| s.name.clone()),
+                    None => v.video.as_ref().map(|s| s.name.clone()),
+                };
+                (v.id, name.unwrap_or_default())
+            })
+            .collect();
+        let prev = previous_version(&names, &name, self.shown);
+        let label = version_label(Path::new(&name), &self.labels());
+        self.versions.push(Version { id, label, author: author.to_owned(), video: Some(video), layers: Vec::new() });
+        self.show([prev, Some(id)]);
+        if self.mode == ViewMode::Single {
+            self.mode = ViewMode::SideBySide;
+        }
+        id
+    }
+}
+
+/// Which version to compare a new one with: the newest of the same shot ("walk_v2" for
+/// "walk_v3"), else the one shown as B, else A.
+pub fn previous_version(versions: &[(u64, String)], new_name: &str, shown: [Option<u64>; 2]) -> Option<u64> {
+    let shot = |n: &str| match version_of(Path::new(n)) {
+        Some((base, k)) => (base.to_lowercase(), k),
+        None => (Path::new(n).file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default(), 0),
+    };
+    let (base, _) = shot(new_name);
+    let same = versions.iter().filter(|(_, n)| shot(n).0 == base).max_by_key(|(id, n)| (shot(n).1, *id)).map(|(id, _)| *id);
+    same.or(shown[1]).or(shown[0])
+}
+
+/// The version a file name names: "walk_v3.mp4" is version 3 of "walk". Separators: _ - . or
+/// a space; "v" in either case.
+pub fn version_of(path: &Path) -> Option<(String, u32)> {
+    let stem = path.file_stem()?.to_string_lossy().into_owned();
+    let digits = stem.len() - stem.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+    if digits == 0 || digits > 6 {
+        return None;
+    }
+    let head = &stem[..stem.len() - digits];
+    let base = head.strip_suffix(['v', 'V'])?;
+    let base = base.strip_suffix(['_', '-', '.', ' '])?;
+    if base.is_empty() {
+        return None;
+    }
+    Some((base.to_owned(), stem[stem.len() - digits..].parse().ok()?))
+}
+
+/// The label of a new version: "v3" for a file named NAME_v3 when no version has it yet, else
+/// the next number.
+pub fn version_label(path: &Path, taken: &[&str]) -> String {
+    if let Some((_, n)) = version_of(path) {
+        let label = format!("v{n}");
+        if !taken.contains(&label.as_str()) {
+            return label;
+        }
+    }
+    let last = taken.iter().filter_map(|l| l.strip_prefix('v')?.parse::<u32>().ok()).max().unwrap_or(0);
+    format!("v{}", last + 1)
+}
+
+impl ProjectData {
+    fn labels(&self) -> Vec<&str> {
+        self.versions.iter().map(|v| v.label.as_str()).collect()
     }
 }
 
@@ -102,6 +312,8 @@ pub enum LoadError {
 pub struct Loaded {
     pub data: ProjectData,
     pub sources: [Option<MediaSource>; 2],
+    /// Where each of `data.versions` is (None: on screen, see `sources`).
+    pub pool: Vec<Option<MediaSource>>,
 }
 
 /// Reads a project and finds its videos.
@@ -142,7 +354,8 @@ pub fn load(path: &Path) -> Result<Loaded, LoadError> {
     }
     let data: ProjectData = serde_json::from_value(value).map_err(|_| LoadError::NotProject)?;
     let sources = data.slots.each_ref().map(|s| s.as_ref().map(|s| resolve(&path, s, len)));
-    Ok(Loaded { data, sources })
+    let pool = data.versions.iter().map(|v| v.video.as_ref().map(|s| resolve(&path, s, len))).collect();
+    Ok(Loaded { data, sources, pool })
 }
 
 /// Where a slot's video is: inside the project, at its path, next to the project at its
@@ -254,8 +467,8 @@ pub struct Saved {
     /// Written next to the target; the UI renames it over the target once no video plays
     /// from the old file. None: the target was updated in place.
     pub tmp: Option<PathBuf>,
-    /// Where the videos are now.
-    pub sources: [Option<MediaSource>; 2],
+    /// Where the videos are now: A, B, then the versions not on screen (as `videos()`).
+    pub sources: Vec<Option<MediaSource>>,
     pub embed: bool,
 }
 
@@ -265,9 +478,10 @@ pub struct SaveJob {
 }
 
 impl SaveJob {
-    /// `data` describes the project (its slot path fields are filled in here), `sources`
-    /// where the videos are now, `current` the file the project was loaded from.
-    pub fn start(target: PathBuf, embed: bool, data: ProjectData, sources: [Option<MediaSource>; 2], current: Option<PathBuf>) -> Self {
+    /// `data` describes the project (its videos' path fields are filled in here), `sources`
+    /// where the videos are now (A, B, then the versions not on screen, as `videos()`),
+    /// `current` the file the project was loaded from.
+    pub fn start(target: PathBuf, embed: bool, data: ProjectData, sources: Vec<Option<MediaSource>>, current: Option<PathBuf>) -> Self {
         let progress = Arc::new(Progress::default());
         let p = progress.clone();
         let handle = std::thread::Builder::new()
@@ -312,7 +526,7 @@ fn save(
     target: &Path,
     embed: bool,
     mut data: ProjectData,
-    sources: [Option<MediaSource>; 2],
+    sources: Vec<Option<MediaSource>>,
     current: Option<&Path>,
     progress: &Progress,
 ) -> Result<Saved, SaveError> {
@@ -326,8 +540,8 @@ fn save(
                 Some(MediaSource::File(_)) => false,
             });
         if in_place {
-            for (slot, src) in data.slots.iter_mut().zip(&sources) {
-                if let (Some(slot), Some(MediaSource::Region { offset, length, .. })) = (slot.as_mut(), src) {
+            for (slot, src) in data.videos_mut().zip(&sources) {
+                if let (Some(slot), Some(MediaSource::Region { offset, length, .. })) = (slot, src) {
                     slot.path = None;
                     slot.relative = None;
                     slot.embedded = Some(Blob { offset: *offset, length: *length });
@@ -344,8 +558,8 @@ fn save(
         let total: u64 = sources.iter().flatten().filter(|s| matches!(s, MediaSource::Region { .. })).map(source_size).sum();
         progress.total.store(total, Ordering::Relaxed);
         let result = (|| {
-            for (i, src) in sources.iter().enumerate() {
-                let Some(slot) = data.slots[i].as_mut() else { continue };
+            for (i, (slot, src)) in data.videos_mut().zip(&sources).enumerate() {
+                let Some(slot) = slot else { continue };
                 slot.embedded = None;
                 let path = match src {
                     Some(MediaSource::File(p)) => p.clone(),
@@ -446,21 +660,23 @@ fn rewrite_header(target: &Path, data: &ProjectData) -> Result<bool, SaveError> 
     Ok(true)
 }
 
-fn write_container(target: &Path, mut data: ProjectData, sources: [Option<MediaSource>; 2], progress: &Progress) -> Result<Saved, SaveError> {
-    let sizes = sources.each_ref().map(|s| s.as_ref().map(source_size));
+fn write_container(target: &Path, mut data: ProjectData, sources: Vec<Option<MediaSource>>, progress: &Progress) -> Result<Saved, SaveError> {
+    let sizes: Vec<Option<u64>> = sources.iter().map(|s| s.as_ref().map(source_size)).collect();
     progress.total.store(sizes.iter().flatten().sum(), Ordering::Relaxed);
     let align = |v: u64| v.div_ceil(ALIGN) * ALIGN;
     // Room for the description to grow (more layers) without rewriting the videos.
     let estimate = header_json(&data)?.len() as u64 + 200;
     let cap = align((estimate * 2).max(256 << 10));
     let mut offset = align(PREFIX + cap);
-    let mut new_sources: [Option<MediaSource>; 2] = [None, None];
-    for i in 0..2 {
-        let (Some(slot), Some(size)) = (data.slots[i].as_mut(), sizes[i]) else { continue };
+    let mut new_sources: Vec<Option<MediaSource>> = vec![None; sources.len()];
+    let mut blobs: Vec<Option<Blob>> = vec![None; sources.len()];
+    for (i, slot) in data.videos_mut().enumerate() {
+        let (Some(slot), Some(Some(size))) = (slot, sizes.get(i)) else { continue };
         slot.path = None;
         slot.relative = None;
-        slot.embedded = Some(Blob { offset, length: size });
-        new_sources[i] = Some(MediaSource::Region { file: target.to_path_buf(), offset, length: size, name: slot.name.clone() });
+        slot.embedded = Some(Blob { offset, length: *size });
+        blobs[i] = slot.embedded.clone();
+        new_sources[i] = Some(MediaSource::Region { file: target.to_path_buf(), offset, length: *size, name: slot.name.clone() });
         offset = align(offset + size);
     }
     let mut json = header_json(&data)?;
@@ -475,9 +691,8 @@ fn write_container(target: &Path, mut data: ProjectData, sources: [Option<MediaS
     f.write_all(&VERSION.to_le_bytes())?;
     f.write_all(&(cap as u32).to_le_bytes())?;
     f.write_all(&json)?;
-    for i in 0..2 {
-        let (Some(src), Some(slot)) = (&sources[i], &data.slots[i]) else { continue };
-        let Some(blob) = &slot.embedded else { continue };
+    for (src, blob) in sources.iter().zip(&blobs) {
+        let (Some(src), Some(blob)) = (src, blob) else { continue };
         let pos = f.stream_position()?;
         f.write_all(&vec![0u8; (blob.offset - pos) as usize])?;
         copy_source(src, &mut f, progress)?;
@@ -528,6 +743,20 @@ mod tests {
     }
 
     #[test]
+    fn version_names() {
+        assert_eq!(version_of(Path::new("walk_v3.mp4")), Some(("walk".into(), 3)));
+        assert_eq!(version_of(Path::new("C:\\x\\Run Cycle V012.mov")), Some(("Run Cycle".into(), 12)));
+        assert_eq!(version_of(Path::new("shot-v2.mp4")), Some(("shot".into(), 2)));
+        assert_eq!(version_of(Path::new("shot_010.mp4")), None);
+        assert_eq!(version_of(Path::new("v2.mp4")), None);
+        assert_eq!(version_of(Path::new("dev2.mp4")), None);
+        assert_eq!(version_label(Path::new("a_v7.mp4"), &[]), "v7");
+        assert_eq!(version_label(Path::new("a_v7.mp4"), &["v7"]), "v8");
+        assert_eq!(version_label(Path::new("final.mp4"), &[]), "v1");
+        assert_eq!(version_label(Path::new("final.mp4"), &["v1", "v10"]), "v11");
+    }
+
+    #[test]
     fn relative_paths() {
         assert_eq!(relative_to(Path::new("C:\\a\\b\\v.mp4"), Path::new("C:\\a\\c")), Some(PathBuf::from("..\\b\\v.mp4")));
         assert_eq!(relative_to(Path::new("C:\\a\\v.mp4"), Path::new("C:\\a")), Some(PathBuf::from("v.mp4")));
@@ -544,7 +773,7 @@ mod tests {
 
         // Linked.
         let linked = d.join("linked.duo");
-        let mut job = SaveJob::start(linked.clone(), false, data.clone(), [Some(MediaSource::File(video.clone())), None], None);
+        let mut job = SaveJob::start(linked.clone(), false, data.clone(), vec![Some(MediaSource::File(video.clone())), None], None);
         run(&mut job);
         let l = load(&linked).unwrap();
         assert_eq!(l.sources[0], Some(MediaSource::File(video.clone())));
@@ -553,7 +782,7 @@ mod tests {
 
         // Embedded: the video bytes are inside, at the recorded offset.
         let packed = d.join("packed.duo");
-        let mut job = SaveJob::start(packed.clone(), true, data.clone(), [Some(MediaSource::File(video.clone())), None], None);
+        let mut job = SaveJob::start(packed.clone(), true, data.clone(), vec![Some(MediaSource::File(video.clone())), None], None);
         let saved = run(&mut job);
         let l = load(&packed).unwrap();
         let Some(MediaSource::Region { offset, length, .. }) = &l.sources[0] else { panic!("not embedded") };
@@ -572,11 +801,30 @@ mod tests {
 
         // Embedded back to linked: the video is extracted next to the project.
         let unpacked = d.join("unpacked.duo");
-        let mut job = SaveJob::start(unpacked.clone(), false, l.data.clone(), l.sources.clone(), Some(packed.clone()));
+        let mut job = SaveJob::start(unpacked.clone(), false, l.data.clone(), l.sources.to_vec(), Some(packed.clone()));
         let s = run(&mut job);
         let Some(MediaSource::File(out)) = &s.sources[0] else { panic!() };
         assert_eq!(out, &d.join("clip (2).mp4"));
         assert_eq!(std::fs::read(out).unwrap(), bytes);
+
+        // A version not on screen is embedded too, and found again.
+        let mut pooled = data.clone();
+        pooled.shown = [Some(2), None];
+        pooled.versions = vec![
+            Version { id: 1, label: "v1".into(), author: String::new(), video: Some(slot("old.mp4")), layers: vec![Layer::new(5, 0, 1, 2)] },
+            Version { id: 2, label: "v2".into(), author: "agent".into(), video: None, layers: Vec::new() },
+        ];
+        let old = d.join("old.mp4");
+        std::fs::write(&old, &bytes[..1000]).unwrap();
+        let both = d.join("both.duo");
+        let mut job = SaveJob::start(both.clone(), true, pooled, vec![Some(MediaSource::File(video.clone())), None, Some(MediaSource::File(old.clone())), None], None);
+        run(&mut job);
+        let l = load(&both).unwrap();
+        let Some(MediaSource::Region { length, .. }) = &l.pool[0] else { panic!("version not embedded") };
+        assert_eq!(*length, 1000);
+        assert!(l.pool[1].is_none());
+        assert_eq!(l.data.all_layers().count(), 1);
+        assert_eq!(l.data.shown_label(0), Some("v2"));
 
         std::fs::write(d.join("junk.duo"), b"hello").unwrap();
         assert!(matches!(load(&d.join("junk.duo")), Err(LoadError::NotProject)));

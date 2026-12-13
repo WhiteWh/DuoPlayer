@@ -1,0 +1,404 @@
+//! `duo mcp`: DuoPlayer's API as a Model Context Protocol server over stdio, so an agent
+//! (Claude Code, Codex and the like) gets its tools without reading the command line help.
+//!
+//! Messages are JSON-RPC 2.0, one per line. Each tool call runs on a thread of its own: waiting
+//! for the user can take minutes, and other requests keep being answered meanwhile.
+
+use std::io::{BufRead, Write};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+use super::{Conn, query};
+
+const VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
+const LATEST: &str = "2025-06-18";
+
+const INSTRUCTIONS: &str = "DuoPlayer is the video player a person uses to review animation renders: they play \
+videos (A and B side by side or overlaid, or one) and leave comments, drawings and text on frame ranges, then press \
+\"Send to agent\". Typical loop: wait_for_user; get_comments with status \"open\"; get_shot for each comment to see \
+what is meant; fix the animation and render a NEW file next to the old one named NAME_v2.mp4, NAME_v3.mp4... (in a \
+review folder it is picked up as the next version and shown as B next to the one before it as A; elsewhere call \
+add_version); then set_comment_status \"fixed\" with a note on what you changed. The person checks and accepts or \
+reopens. Points are fractions of the frame: [0,0] top left, [1,1] bottom right.";
+
+type Out = Arc<Mutex<std::io::Stdout>>;
+
+fn send(out: &Out, msg: &Value) {
+    let mut o = out.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = writeln!(o, "{msg}");
+    let _ = o.flush();
+}
+
+pub fn serve(port: Option<u16>, token: Option<String>) {
+    let out: Out = Arc::new(Mutex::new(std::io::stdout()));
+    let author = Arc::new(Mutex::new(String::from("agent")));
+    let stdin = std::io::stdin();
+    let mut calls = Vec::new();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let msg: Value = match serde_json::from_str(&line) {
+            Ok(v) => v,
+            Err(e) => {
+                send(&out, &json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": e.to_string() } }));
+                continue;
+            }
+        };
+        let id = msg.get("id").cloned();
+        let method = msg["method"].as_str().unwrap_or("").to_owned();
+        let Some(id) = id else { continue }; // a notification
+        let reply = |result: Result<Value, (i64, String)>| match result {
+            Ok(r) => json!({ "jsonrpc": "2.0", "id": id, "result": r }),
+            Err((code, m)) => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": m } }),
+        };
+        match method.as_str() {
+            "initialize" => {
+                let asked = msg["params"]["protocolVersion"].as_str().unwrap_or(LATEST);
+                let version = if VERSIONS.contains(&asked) { asked } else { LATEST };
+                if let Some(name) = msg["params"]["clientInfo"]["name"].as_str().filter(|n| !n.trim().is_empty()) {
+                    *author.lock().unwrap() = name.chars().take(40).collect();
+                }
+                send(
+                    &out,
+                    &reply(Ok(json!({
+                        "protocolVersion": version,
+                        "capabilities": { "tools": { "listChanged": false } },
+                        "serverInfo": { "name": "duoplayer", "title": "DuoPlayer", "version": env!("CARGO_PKG_VERSION") },
+                        "instructions": INSTRUCTIONS,
+                    }))),
+                );
+            }
+            "ping" => send(&out, &reply(Ok(json!({})))),
+            "tools/list" => send(&out, &reply(Ok(json!({ "tools": tools() })))),
+            "tools/call" => {
+                let (out, author, token) = (out.clone(), author.lock().unwrap().clone(), token.clone());
+                let params = msg["params"].clone();
+                calls.retain(|c: &std::thread::JoinHandle<()>| !c.is_finished());
+                calls.push(std::thread::spawn(move || {
+                    let name = params["name"].as_str().unwrap_or("").to_owned();
+                    let args = params.get("arguments").cloned().unwrap_or(json!({}));
+                    let result = match Conn::locate(port, token) {
+                        Ok(conn) => call(&conn, &name, &args, &author),
+                        Err(e) => Err(e),
+                    };
+                    let result = match result {
+                        Ok(content) => json!({ "content": content, "isError": false }),
+                        Err(e) => json!({ "content": [{ "type": "text", "text": e }], "isError": true }),
+                    };
+                    send(&out, &json!({ "jsonrpc": "2.0", "id": id, "result": result }));
+                }));
+            }
+            _ => send(&out, &reply(Err((-32601, format!("unknown method {method}"))))),
+        }
+    }
+    // Input closed: answer the calls still running before leaving.
+    for c in calls {
+        let _ = c.join();
+    }
+}
+
+fn text(v: &Value) -> Vec<Value> {
+    vec![json!({ "type": "text", "text": serde_json::to_string_pretty(v).unwrap_or_default() })]
+}
+
+fn get(conn: &Conn, path: &str) -> Result<Value, String> {
+    conn.try_json("GET", path, None, Duration::from_secs(30)).map_err(|(_, e)| e)
+}
+
+fn post(conn: &Conn, path: &str, body: &Value) -> Result<Value, String> {
+    conn.try_json("POST", path, Some(body), Duration::from_secs(30)).map_err(|(_, e)| e)
+}
+
+/// Copies the listed keys that are set from `args` into a JSON object.
+fn pick(args: &Value, keys: &[&str]) -> Value {
+    let mut o = serde_json::Map::new();
+    for k in keys {
+        if let Some(v) = args.get(*k).filter(|v| !v.is_null()) {
+            o.insert((*k).to_owned(), v.clone());
+        }
+    }
+    Value::Object(o)
+}
+
+fn item_query(args: &Value) -> Option<String> {
+    match &args["item"] {
+        Value::Number(n) => Some(n.to_string()),
+        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        _ => None,
+    }
+}
+
+fn call(conn: &Conn, name: &str, args: &Value, author: &str) -> Result<Vec<Value>, String> {
+    match name {
+        "status" => Ok(text(&get(conn, "/v1/status")?)),
+        "get_comments" => {
+            let path = match item_query(args) {
+                Some(i) => format!("/v1/comments?{}", query(&[("item", i)])),
+                None => "/v1/comments".into(),
+            };
+            let mut v = get(conn, &path)?;
+            let status = args["status"].as_str().unwrap_or("all");
+            if status != "all" {
+                let keep = |c: &mut Value| {
+                    if let Some(a) = c["comments"].as_array_mut() {
+                        a.retain(|x| x["status"] == status);
+                    }
+                };
+                match v["items"].as_array_mut() {
+                    Some(items) => items.iter_mut().for_each(keep),
+                    None => keep(&mut v),
+                }
+            }
+            Ok(text(&v))
+        }
+        "get_shot" => {
+            let mut q: Vec<(&str, String)> = Vec::new();
+            if let Some(i) = item_query(args) {
+                q.push(("item", i));
+            }
+            if let Some(c) = args["comment"].as_u64() {
+                q.push(("comment", c.to_string()));
+                if args["at_end"] == true {
+                    q.push(("at", "end".into()));
+                }
+            }
+            if let Some(v) = args["video"].as_str() {
+                q.push(("video", v.into()));
+            }
+            if let Some(f) = args["frame"].as_i64() {
+                q.push(("frame", f.to_string()));
+            }
+            if let Some(l) = args["layers"].as_str() {
+                q.push(("layers", l.into()));
+            }
+            q.push(("height", args["height"].as_u64().unwrap_or(540).clamp(64, 2160).to_string()));
+            let png = conn.try_png(&format!("/v1/shot?{}", query(&q)))?;
+            let what = q.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(", ");
+            Ok(vec![json!({ "type": "image", "data": base64(&png), "mimeType": "image/png" }), json!({ "type": "text", "text": format!("Frame: {what}") })])
+        }
+        "add_comment" => {
+            let mut body = pick(args, &["video", "frames", "frame", "text", "at", "color", "size", "name", "item", "marks"]);
+            body["author"] = args["author"].as_str().unwrap_or(author).into();
+            Ok(text(&post(conn, "/v1/comments", &body)?))
+        }
+        "set_comment_status" => {
+            let id = args["id"].as_u64().ok_or("id: the comment's id")?;
+            let mut body = pick(args, &["status", "note", "item"]);
+            body["author"] = author.into();
+            Ok(text(&post(conn, &format!("/v1/comments/{id}"), &body)?))
+        }
+        "delete_comment" => {
+            let id = args["id"].as_u64().ok_or("id: the comment's id")?;
+            let q = item_query(args).map(|i| format!("?item={i}")).unwrap_or_default();
+            Ok(text(&conn.try_json("DELETE", &format!("/v1/comments/{id}{q}"), None, Duration::from_secs(30)).map_err(|(_, e)| e)?))
+        }
+        "wait_for_user" => {
+            let timeout = args["timeout_seconds"].as_f64().unwrap_or(600.0).clamp(1.0, 3600.0);
+            let handoff = get(conn, "/v1/status")?["handoff"].as_u64().unwrap_or(0);
+            let start = Instant::now();
+            loop {
+                let left = (timeout - start.elapsed().as_secs_f64()).clamp(0.0, 300.0);
+                let q = query(&[("handoff", handoff.to_string()), ("timeout", format!("{left:.1}"))]);
+                let v = conn.try_json("GET", &format!("/v1/wait?{q}"), None, Duration::from_secs_f64(left + 30.0)).map_err(|(_, e)| e)?;
+                if v["sent"] == true {
+                    return Ok(text(&json!({ "sent": true, "next": "get_comments with status \"open\"" })));
+                }
+                if start.elapsed().as_secs_f64() >= timeout {
+                    return Ok(text(&json!({ "sent": false, "timeout": true })));
+                }
+            }
+        }
+        "list_items" => Ok(text(&get(conn, "/v1/items")?)),
+        "open_item" => {
+            let id = args["id"].as_u64().ok_or("id: the clip's id")?;
+            Ok(text(&post(conn, &format!("/v1/items/{id}/open"), &json!({}))?))
+        }
+        "set_item_status" => {
+            let id = args["id"].as_u64().ok_or("id: the clip's id")?;
+            Ok(text(&post(conn, &format!("/v1/items/{id}"), &pick(args, &["status"]))?))
+        }
+        "add_item" => {
+            let mut body = pick(args, &["videos", "name", "open"]);
+            body["author"] = author.into();
+            Ok(text(&post(conn, "/v1/items", &body)?))
+        }
+        "add_version" => {
+            let mut body = pick(args, &["video", "item"]);
+            body["author"] = author.into();
+            Ok(text(&post(conn, "/v1/versions", &body)?))
+        }
+        "compare_versions" => Ok(text(&post(conn, "/v1/versions/show", &pick(args, &["a", "b", "item"]))?)),
+        "open" => Ok(text(&post(conn, "/v1/open", &pick(args, &["files", "folder"]))?)),
+        "reload" => Ok(text(&post(conn, "/v1/reload", &json!({}))?)),
+        "seek" => Ok(text(&post(conn, "/v1/seek", &pick(args, &["video", "frame", "time"]))?)),
+        other => Err(format!("unknown tool {other}")),
+    }
+}
+
+fn tools() -> Vec<Value> {
+    let item = json!({ "type": "integer", "description": "A clip of the open review folder (see list_items); default: what is on screen" });
+    let video = json!({ "type": "string", "enum": ["A", "B"] });
+    let point = json!({ "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 });
+    let ro = json!({ "readOnlyHint": true, "openWorldHint": false });
+    let rw = json!({ "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false });
+    let tool = |name: &str, title: &str, description: &str, properties: Value, required: &[&str], annotations: &Value| {
+        json!({
+            "name": name,
+            "title": title,
+            "description": description,
+            "inputSchema": { "type": "object", "properties": properties, "required": required },
+            "annotations": annotations,
+        })
+    };
+    vec![
+        tool("status", "App status", "DuoPlayer's state: the videos on screen (A, B: file, size, fps, frames, trim, version), the view, the review folder and clip on screen.", json!({}), &[], &ro),
+        tool(
+            "get_comments",
+            "Read comments",
+            "The person's comments: id, video A/B, version, status (open: to fix; fixed: you fixed it, the person checks; accepted), frame range and time, text, shapes (points are 0..1 of the frame, points_px pixels), replies. Also the videos and versions.",
+            json!({
+                "item": { "type": ["integer", "string"], "description": "A clip id of the review folder, or \"all\" for every clip; default: what is on screen" },
+                "status": { "type": "string", "enum": ["open", "fixed", "accepted", "all"], "description": "Only comments with this status (default all)" }
+            }),
+            &[],
+            &ro,
+        ),
+        tool(
+            "get_shot",
+            "Frame as an image",
+            "A frame as PNG: the frame a comment starts (or ends) on with the comment drawn, or any frame of video A or B.",
+            json!({
+                "comment": { "type": "integer", "description": "A comment's id: its first frame, with it drawn" },
+                "at_end": { "type": "boolean", "description": "With comment: its last frame instead" },
+                "video": video, "frame": { "type": "integer" },
+                "layers": { "type": "string", "enum": ["only", "all", "none"], "description": "Which comments to draw (default: that comment only; all for a plain frame)" },
+                "height": { "type": "integer", "description": "Image height in pixels (default 540)" },
+                "item": item
+            }),
+            &[],
+            &ro,
+        ),
+        tool(
+            "add_comment",
+            "Add a comment",
+            "Adds your own comment (a layer) on video A or B for a frame range: text in a box and/or shapes. Returns its id.",
+            json!({
+                "video": video,
+                "frames": { "type": "array", "items": { "type": "integer" }, "minItems": 2, "maxItems": 2, "description": "First and last frame" },
+                "frame": { "type": "integer", "description": "One frame (instead of frames); default: the frame on screen" },
+                "text": { "type": "string" }, "at": point, "color": { "type": "string", "description": "#rrggbb" },
+                "size": { "type": "number", "description": "Text height or line width, fraction of the video height" },
+                "name": { "type": "string" },
+                "marks": { "type": "array", "items": { "type": "object", "properties": {
+                    "type": { "type": "string", "enum": ["arrow", "line", "rect", "ellipse", "pen", "text"] },
+                    "points": { "type": "array", "items": point }, "color": { "type": "string" }, "width": { "type": "number" }, "text": { "type": "string" }
+                }, "required": ["type", "points"] } },
+                "item": item
+            }),
+            &["video"],
+            &rw,
+        ),
+        tool(
+            "set_comment_status",
+            "Mark fixed / reply",
+            "Sets a comment's status (fixed once you changed the animation; the person then accepts or reopens it) and/or adds a note: what you did, or a question.",
+            json!({
+                "id": { "type": "integer" },
+                "status": { "type": "string", "enum": ["fixed", "open", "accepted"] },
+                "note": { "type": "string" },
+                "item": item
+            }),
+            &["id"],
+            &rw,
+        ),
+        tool("delete_comment", "Delete a comment", "Removes a comment.", json!({ "id": { "type": "integer" }, "item": item }), &["id"], &json!({ "destructiveHint": true, "openWorldHint": false })),
+        tool(
+            "wait_for_user",
+            "Wait for the person",
+            "Waits until the person presses \"Send to agent\" in DuoPlayer (their comments are ready), or the timeout.",
+            json!({ "timeout_seconds": { "type": "number", "description": "Default 600, at most 3600" } }),
+            &[],
+            &ro,
+        ),
+        tool("list_items", "Review folder clips", "The clips of the open review folder: id, name, status (new, seen, done), comments, open comments, versions, videos.", json!({}), &[], &ro),
+        tool("open_item", "Show a clip", "Shows a clip of the review folder to the person.", json!({ "id": { "type": "integer" } }), &["id"], &rw),
+        tool(
+            "set_item_status",
+            "Clip status",
+            "Sets a clip's status in the review folder.",
+            json!({ "id": { "type": "integer" }, "status": { "type": "string", "enum": ["new", "seen", "done"] } }),
+            &["id", "status"],
+            &rw,
+        ),
+        tool(
+            "add_item",
+            "Add a clip",
+            "Adds a clip of one or two videos (A, B: e.g. before and after) to the review folder.",
+            json!({ "videos": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 2, "description": "Absolute paths" }, "name": { "type": "string" }, "open": { "type": "boolean" } }),
+            &["videos"],
+            &rw,
+        ),
+        tool(
+            "add_version",
+            "Add a version",
+            "Adds a new render as the next version of the video: shown as B next to the version before it as A; the comments stay on the version they were made on. Not needed for files named NAME_vN in a review folder.",
+            json!({ "video": { "type": "string", "description": "Absolute path of the new render" }, "item": item }),
+            &["video"],
+            &rw,
+        ),
+        tool(
+            "compare_versions",
+            "Compare versions",
+            "Shows two versions as A and B.",
+            json!({ "a": { "type": "string", "description": "Label (v2) or id" }, "b": { "type": "string" }, "item": item }),
+            &[],
+            &rw,
+        ),
+        tool(
+            "open",
+            "Open videos or a folder",
+            "Opens one or two videos (A, B) or a .duo project, or a folder of clips to review.",
+            json!({ "files": { "type": "array", "items": { "type": "string" }, "maxItems": 2 }, "folder": { "type": "string" } }),
+            &[],
+            &rw,
+        ),
+        tool("reload", "Reload videos", "Reopens the videos on screen from disk after you rendered over the same files; comments and trims stay.", json!({}), &[], &rw),
+        tool(
+            "seek",
+            "Go to a frame",
+            "Moves the playhead of the person's player to a frame or time of video A or B.",
+            json!({ "video": video, "frame": { "type": "integer" }, "time": { "type": "number" } }),
+            &[],
+            &rw,
+        ),
+    ]
+}
+
+fn base64(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for c in data.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if c.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if c.len() > 2 { T[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn base64() {
+        assert_eq!(super::base64(b""), "");
+        assert_eq!(super::base64(b"f"), "Zg==");
+        assert_eq!(super::base64(b"fo"), "Zm8=");
+        assert_eq!(super::base64(b"foo"), "Zm9v");
+        assert_eq!(super::base64(b"foobar"), "Zm9vYmFy");
+    }
+}

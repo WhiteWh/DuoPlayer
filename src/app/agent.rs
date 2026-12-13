@@ -9,11 +9,11 @@ use serde_json::{Value, json};
 
 use super::{After, App, is_project};
 use crate::theme::SLOT_NAMES;
-use crate::api::{Command, NewComment, NewMark, SharedFolder, SharedItem, comments_json, source_json};
+use crate::api::{Command, NewComment, NewMark, SharedFolder, SharedItem, comments_json, source_json, versions_json};
 use crate::workspace::Status;
 use crate::decoder::MediaSource;
 use crate::export::Input;
-use crate::layers::{Layer, Mark, Tool};
+use crate::layers::{Layer, Mark, Reply, State, Tool};
 use crate::project::ViewMode;
 
 /// Colour of an agent's comments unless it picks one: cyan, unlike the user's red.
@@ -24,9 +24,10 @@ const REFRESH: Duration = Duration::from_millis(100);
 #[derive(Clone, PartialEq, Default)]
 pub struct Seen {
     layers: Vec<Layer>,
+    versions: Vec<crate::project::Version>,
     videos: [(Option<MediaSource>, bool, u64); 2],
     /// The review folder: which clip is on screen, and each one's status and comments.
-    items: Option<(Option<u64>, Vec<(u64, Status, usize, bool)>)>,
+    items: Option<(Option<u64>, Vec<(u64, Status, (usize, usize), bool)>)>,
 }
 
 #[derive(Default)]
@@ -70,6 +71,7 @@ impl App {
         }
         let seen = Seen {
             layers: self.layers.list.clone(),
+            versions: self.versions.clone(),
             videos: std::array::from_fn(|i| {
                 let s = &self.slots[i];
                 (s.source.clone(), s.ready(), s.duration().to_bits())
@@ -147,6 +149,7 @@ impl App {
 
     /// Status, videos and comments, as agents read them.
     fn api_state(&self) -> Value {
+        let data = self.project_data();
         let videos: Vec<Value> = (0..2)
             .map(|i| {
                 let s = &self.slots[i];
@@ -157,6 +160,9 @@ impl App {
                 }
                 if s.source.is_some() {
                     o.insert("name".into(), s.name.clone().into());
+                }
+                if let Some(l) = data.shown_label(i) {
+                    o.insert("version".into(), l.into());
                 }
                 if let Some(e) = s.error() {
                     o.insert("error".into(), format!("{e:?}").into());
@@ -176,7 +182,7 @@ impl App {
             })
             .collect();
         let infos = [self.slots[0].info(), self.slots[1].info()];
-        let comments = comments_json(&self.layers.list, infos, self.tr().layer_n);
+        let comments = comments_json(&data, infos, self.tr().layer_n);
         let item = self.current_item().map(|i| json!({ "id": i.id, "name": i.name, "status": i.status.name() }));
         json!({
             "app": "DuoPlayer",
@@ -189,6 +195,7 @@ impl App {
             "folder": self.library.ws.as_ref().map(|w| w.folder.display().to_string()),
             "item": item,
             "videos": videos,
+            "versions": versions_json(&data),
             "comments": comments,
         })
     }
@@ -247,7 +254,12 @@ impl App {
                     let found = data.is_some_and(|d| {
                         let n = d.layers.len();
                         d.layers.retain(|l| l.id != id);
-                        d.layers.len() != n
+                        let pooled = d.versions.iter_mut().any(|v| {
+                            let n = v.layers.len();
+                            v.layers.retain(|l| l.id != id);
+                            v.layers.len() != n
+                        });
+                        d.layers.len() != n || pooled
                     });
                     let _ = reply.send(found);
                     return;
@@ -260,7 +272,12 @@ impl App {
                         self.layers.active = None;
                     }
                 }
-                let _ = reply.send(found);
+                let pooled = self.versions.iter_mut().any(|v| {
+                    let n = v.layers.len();
+                    v.layers.retain(|l| l.id != id);
+                    v.layers.len() != n
+                });
+                let _ = reply.send(found || pooled);
             }
             Command::OpenFolder(p) => self.request(After::OpenFolder(p), ctx),
             Command::SelectItem(id, reply) => {
@@ -286,6 +303,46 @@ impl App {
                 }
                 let _ = reply.send(Ok(id));
             }
+            Command::Resolve { id, item, state, note, author, reply } => {
+                let _ = reply.send(self.resolve_comment(id, item, state, note, author));
+            }
+            Command::AddVersion { item, video, author, reply } => {
+                let current = self.library.ws.as_ref().and_then(|w| w.current);
+                let r = match (item, &mut self.library.ws) {
+                    (Some(id), Some(ws)) if Some(id) != current => match ws.get(id) {
+                        None => Err("no such item".into()),
+                        Some(i) if i.data.is_none() => Err("that item is a project file: open it first (POST /v1/items/ID/open)".into()),
+                        Some(_) => ws.add_version(id, &video, &author).ok_or_else(|| "could not add it".to_owned()),
+                    },
+                    (Some(_), None) => Err("no review folder is open".into()),
+                    _ => Ok(self.version_arrived(MediaSource::File(video), &author, ctx)),
+                };
+                let _ = reply.send(r);
+            }
+            Command::ShowVersions { item, a, b, reply } => {
+                let current = self.library.ws.as_ref().and_then(|w| w.current);
+                let r = if item.is_some_and(|i| Some(i) != current) {
+                    Err("that clip is not on screen: POST /v1/items/ID/open first".into())
+                } else {
+                    let find = |l: &Option<String>| -> Result<Option<u64>, String> {
+                        let Some(l) = l else { return Ok(None) };
+                        self.versions
+                            .iter()
+                            .find(|v| v.label.eq_ignore_ascii_case(l.trim()) || l.trim().parse::<u64>().is_ok_and(|n| n == v.id))
+                            .map(|v| Some(v.id))
+                            .ok_or_else(|| format!("no version {l:?}: see \"versions\" in GET /v1/comments"))
+                    };
+                    match (find(&a), find(&b)) {
+                        (Ok(ia), Ok(ib)) => {
+                            let want = [ia.or(self.shown[0]), ib.or(self.shown[1])];
+                            self.show_versions(want, ctx);
+                            Ok(())
+                        }
+                        (Err(e), _) | (_, Err(e)) => Err(e),
+                    }
+                };
+                let _ = reply.send(r);
+            }
         }
         ctx.request_repaint();
     }
@@ -303,14 +360,14 @@ impl App {
         if data.slots[slot].is_none() {
             return Err("that item has no such video".into());
         }
-        let next_id = data.layers.iter().map(|l| l.id).max().unwrap_or(0) + 1;
+        let next_id = data.all_layers().map(|l| l.id).max().unwrap_or(0) + 1;
         c.frames = c.frames.or(c.frame.map(|f| [f, f])).or(Some([0, 0]));
         let (marks, name, author) = self.agent_marks(&c)?;
         let [mut from, mut to] = c.frames.unwrap();
         if from > to {
             std::mem::swap(&mut from, &mut to);
         }
-        let layer = Layer { id: next_id, slot, name, from: from.max(0), to: to.max(0), visible: true, marks, author };
+        let layer = Layer { name, marks, author, ..Layer::new(next_id, slot, from.max(0), to.max(0)) };
         let it = self.library.ws.as_mut().and_then(|w| w.get_mut(item)).unwrap();
         it.data.as_mut().unwrap().layers.push(layer);
         Ok(next_id)
@@ -335,8 +392,36 @@ impl App {
         self.layers.checkpoint();
         let id = self.layers.next_id;
         self.layers.next_id += 1;
-        self.layers.list.push(Layer { id, slot, name, from, to, visible: true, marks, author });
+        self.layers.list.push(Layer { name, marks, author, ..Layer::new(id, slot, from, to) });
         Ok(id)
+    }
+
+    /// Sets the state of a comment and/or answers it: on screen, on a version not on screen,
+    /// or on a clip of the review folder that is not on screen.
+    fn resolve_comment(&mut self, id: u64, item: Option<u64>, state: Option<State>, note: Option<String>, author: String) -> Result<(), String> {
+        let change = |l: &mut Layer| {
+            if let Some(s) = state {
+                l.set_state(s);
+            }
+            if let Some(n) = &note {
+                l.replies.push(Reply { author: author.clone(), text: n.clone() });
+            }
+        };
+        let current = self.library.ws.as_ref().and_then(|w| w.current);
+        if let Some(item) = item.filter(|&i| Some(i) != current) {
+            let ws = self.library.ws.as_mut().ok_or("no review folder is open")?;
+            let it = ws.get_mut(item).ok_or("no such item")?;
+            let data = it.data.as_mut().ok_or("that item is a project file: open it first (POST /v1/items/ID/open)")?;
+            let l = data.layers.iter_mut().chain(data.versions.iter_mut().flat_map(|v| v.layers.iter_mut())).find(|l| l.id == id).ok_or("no such comment")?;
+            change(l);
+            return Ok(());
+        }
+        if self.layers.list.iter().any(|l| l.id == id) {
+            self.layers.checkpoint();
+        }
+        let l = self.layers.list.iter_mut().chain(self.versions.iter_mut().flat_map(|v| v.layers.iter_mut())).find(|l| l.id == id).ok_or("no such comment")?;
+        change(l);
+        Ok(())
     }
 
     /// The shapes, name and author of a comment an agent adds.

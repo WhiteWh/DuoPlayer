@@ -55,6 +55,10 @@ impl Input {
 pub struct Settings {
     pub mode: ViewMode,
     pub opacity: f32,
+    /// How the overlay combines the videos; the wipe line (0..1); the difference's gain.
+    pub blend: crate::project::Blend,
+    pub wipe: f32,
+    pub gain: f32,
     /// Output height; None: the videos' own.
     pub height: Option<usize>,
     /// Frame rate as a fraction.
@@ -242,6 +246,8 @@ fn run(inputs: &[Option<Input>; 2], s: &Settings, progress: &Progress) -> Result
     let mut enc = Encoder::create(&s.path, plan.width, plan.height, s.fps)?;
     let (w, h) = (plan.width, plan.height);
     let mut canvas = vec![0u8; w * h * 4];
+    // B on its own, for the wipe and the difference.
+    let mut second = Vec::new();
     let mut nv12 = vec![0u8; w * h * 3 / 2];
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 16);
     let overlay = s.mode == ViewMode::Overlay;
@@ -253,12 +259,42 @@ fn run(inputs: &[Option<Input>; 2], s: &Settings, progress: &Progress) -> Result
         }
         let t = k as f64 * s.fps.1 as f64 / s.fps.0 as f64;
         canvas.fill(0);
-        for (i, alpha) in [(0, 1.0f32), (1, if overlay && tracks[0].is_some() { s.opacity } else { 1.0 })] {
+        use crate::project::Blend;
+        let both = tracks.iter().all(Option::is_some);
+        let apart = overlay && both && s.blend != Blend::Opacity;
+        for (i, alpha) in [(0, 1.0f32), (1, if overlay && tracks[0].is_some() && !apart { s.opacity } else { 1.0 })] {
             let (Some(track), Some(rect)) = (tracks[i].as_mut(), plan.rects[i]) else { continue };
             let m = track.input.media_time(t);
             track.advance(m)?;
             if let Some(pic) = track.picture()? {
-                blit(pic, &mut canvas, w, h, rect, alpha, threads);
+                if i == 1 && apart {
+                    second.resize(w * h * 4, 0);
+                    second.fill(0);
+                    blit(pic, &mut second, w, h, rect, 1.0, threads);
+                } else {
+                    blit(pic, &mut canvas, w, h, rect, alpha, threads);
+                }
+            }
+        }
+        if apart && second.len() == canvas.len() {
+            match s.blend {
+                Blend::Wipe => {
+                    let u = union(plan.rects[0], plan.rects[1]);
+                    let split = ((u[0] + u[2] * s.wipe.clamp(0.0, 1.0)).round().max(0.0) as usize).min(w);
+                    for (dst, src) in canvas.chunks_exact_mut(w * 4).zip(second.chunks_exact(w * 4)) {
+                        dst[split * 4..].copy_from_slice(&src[split * 4..]);
+                    }
+                }
+                Blend::Difference => {
+                    let gain = s.gain.max(0.0);
+                    for (d, b) in canvas.iter_mut().zip(&second) {
+                        *d = ((*d as f32 - *b as f32).abs() * gain).min(255.0) as u8;
+                    }
+                    for px in canvas.chunks_exact_mut(4) {
+                        px[3] = 255;
+                    }
+                }
+                Blend::Opacity => {}
             }
         }
         if s.layers {
@@ -360,6 +396,19 @@ fn coefficients(c: ColorSpace) -> [f32; 7] {
 }
 
 /// Scales `pic` into `rect` of the RGBA canvas, blending with `alpha`.
+/// The rect covering both (x, y, w, h).
+fn union(a: Option<[f32; 4]>, b: Option<[f32; 4]>) -> [f32; 4] {
+    match (a, b) {
+        (Some(a), Some(b)) => {
+            let (x0, y0) = (a[0].min(b[0]), a[1].min(b[1]));
+            let (x1, y1) = ((a[0] + a[2]).max(b[0] + b[2]), (a[1] + a[3]).max(b[1] + b[3]));
+            [x0, y0, x1 - x0, y1 - y0]
+        }
+        (Some(r), None) | (None, Some(r)) => r,
+        (None, None) => [0.0; 4],
+    }
+}
+
 fn blit(pic: &Picture, canvas: &mut [u8], w: usize, h: usize, rect: [f32; 4], alpha: f32, threads: usize) {
     let [rx, ry, rw, rh] = rect;
     let x0 = rx.round().max(0.0) as usize;
@@ -633,6 +682,45 @@ mod tests {
         std::fs::write(path, out).unwrap();
     }
 
+    /// The overlay's difference and wipe: A minus itself is black; the wipe runs.
+    #[test]
+    fn export_blends() {
+        let Ok(a) = std::env::var("DUO_TEST_EXPORT_A") else {
+            eprintln!("DUO_TEST_EXPORT_A not set, skipping");
+            return;
+        };
+        let mut ia = input(&a);
+        ia.start = 0.0;
+        ia.end = 1.0;
+        let fps = fps_fraction(ia.info.fps);
+        let inputs = [Some(ia.clone()), Some(ia.clone())];
+        for (blend, name) in [(crate::project::Blend::Difference, "diff"), (crate::project::Blend::Wipe, "wipe")] {
+            let out = std::env::temp_dir().join(format!("duo-export-{name}.mp4"));
+            let s = Settings { mode: ViewMode::Overlay, opacity: 0.5, blend, wipe: 0.3, gain: 4.0, height: Some(360), fps, layers: false, path: out.clone() };
+            run(&inputs, &s, &Progress::default()).unwrap();
+            let (mut src, info) = unsafe { Source::open(&MediaSource::File(out.clone())).unwrap() };
+            let pool = Arc::new(BufferPool::default());
+            let (mut n, mut brightest) = (0, 0u8);
+            loop {
+                match src.read(info.frame_dur()).unwrap() {
+                    Read::Frame(sm) => {
+                        let pic = src.convert(&sm, &pool).unwrap();
+                        brightest = brightest.max(*pic.y.iter().max().unwrap());
+                        n += 1;
+                    }
+                    Read::Again => {}
+                    Read::End => break,
+                }
+            }
+            println!("{name}: {n} frames, brightest luma {brightest}");
+            assert!(n >= 25, "{name}: {n} frames");
+            match blend {
+                crate::project::Blend::Difference => assert!(brightest < 40, "A - A should be black, luma up to {brightest}"),
+                _ => assert!(brightest > 100, "the wipe shows the video"),
+            }
+        }
+    }
+
     #[test]
     fn export_composition() {
         let (Ok(a), Ok(b)) = (std::env::var("DUO_TEST_EXPORT_A"), std::env::var("DUO_TEST_EXPORT_B")) else {
@@ -659,10 +747,12 @@ mod tests {
                 Mark { tool: Tool::Text, points: vec![[0.05, 0.05]], color: [255, 255, 0, 255], width: 0.05, text: "Comment\nline 2".into() },
             ],
             author: String::new(),
+            state: Default::default(),
+            replies: Vec::new(),
         }];
         let fps = fps_fraction(ia.info.fps);
         let out = dir.join("duo-export-a.mp4");
-        let s = Settings { mode: ViewMode::Overlay, opacity: 0.5, height: None, fps, layers: true, path: out.clone() };
+        let s = Settings { mode: ViewMode::Overlay, opacity: 0.5, blend: Default::default(), wipe: 0.5, gain: 1.0, height: None, fps, layers: true, path: out.clone() };
         let inputs = [Some(ia.clone()), None];
         let p = plan(&inputs, &s).unwrap();
         assert_eq!((p.width, p.height, p.frames), (ia.info.width, ia.info.height, 30));
@@ -702,7 +792,7 @@ mod tests {
         // Side by side at 720p with B.
         let ib = input(&b);
         let out = dir.join("duo-export-ab.mp4");
-        let s = Settings { mode: ViewMode::SideBySide, opacity: 0.5, height: Some(720), fps: (30, 1), layers: true, path: out.clone() };
+        let s = Settings { mode: ViewMode::SideBySide, opacity: 0.5, blend: Default::default(), wipe: 0.5, gain: 1.0, height: Some(720), fps: (30, 1), layers: true, path: out.clone() };
         let inputs = [Some(input(&a)), Some(ib)];
         let p = plan(&inputs, &s).unwrap();
         let t0 = std::time::Instant::now();

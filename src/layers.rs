@@ -56,6 +56,53 @@ pub struct Layer {
     /// Who made it: empty for the user, else an AI agent's name.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub author: String,
+    /// Where the remark is: still to fix, fixed (says whoever fixed it), accepted (the person
+    /// checked the fix).
+    #[serde(default, skip_serializing_if = "State::is_open")]
+    pub state: State,
+    /// Answers to the comment, oldest first: what was done about it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replies: Vec<Reply>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum State {
+    #[default]
+    Open,
+    Fixed,
+    Accepted,
+}
+
+impl State {
+    pub fn is_open(&self) -> bool {
+        *self == State::Open
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            State::Open => "open",
+            State::Fixed => "fixed",
+            State::Accepted => "accepted",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<State> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "open" | "todo" | "reopen" => Some(State::Open),
+            "fixed" | "done" | "resolved" => Some(State::Fixed),
+            "accepted" | "accept" | "ok" => Some(State::Accepted),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Reply {
+    /// Empty for the user, else an agent's name.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub author: String,
+    pub text: String,
 }
 
 fn yes() -> bool {
@@ -63,8 +110,25 @@ fn yes() -> bool {
 }
 
 impl Layer {
+    pub fn new(id: u64, slot: usize, from: i64, to: i64) -> Self {
+        Self { id, slot, name: String::new(), from, to, visible: true, marks: Vec::new(), author: String::new(), state: State::Open, replies: Vec::new() }
+    }
+
     pub fn shown_at(&self, frame: i64) -> bool {
         self.visible && frame >= self.from && frame <= self.to
+    }
+
+    /// Changes the state; an accepted remark is hidden, one opened again is shown.
+    pub fn set_state(&mut self, state: State) {
+        if state == self.state {
+            return;
+        }
+        match state {
+            State::Accepted => self.visible = false,
+            State::Open if self.state == State::Accepted => self.visible = true,
+            _ => {}
+        }
+        self.state = state;
     }
 }
 

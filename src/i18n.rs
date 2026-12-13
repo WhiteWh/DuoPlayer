@@ -77,8 +77,8 @@ strings! {
     settings: "Settings", "Настройки";
     language: "Language", "Язык";
     help: "Keyboard shortcuts", "Горячие клавиши";
-    shortcuts: "Space\tplay / pause\n← / →\tprevious / next frame\nShift + ← / →\t±1 second\nHome / End\tstart / end\n1 / 2 / 3\tside by side / overlay / single\n↑ / ↓\topacity of B\nS\tswap A and B\nL\tloop\nD\tdrawing on / off\nP / A / T / E\tpen / arrow / text / eraser\nCtrl + Z / Y\tundo / redo drawing\nCtrl + N / O / S\tnew / open / save project\nCtrl + Shift + O\topen a review folder\nB\tprojects panel\nPgUp / PgDn\tprevious / next clip\nCtrl + Enter\tdone, next clip\nCtrl + E\texport video",
-        "Пробел\tпуск / пауза\n← / →\tкадр назад / вперёд\nShift + ← / →\t±1 секунда\nHome / End\tв начало / в конец\n1 / 2 / 3\tрядом / наложение / одно\n↑ / ↓\tпрозрачность B\nS\tпоменять A и B\nL\tповтор\nD\tрисование вкл. / выкл.\nP / A / T / E\tперо / стрелка / текст / ластик\nCtrl + Z / Y\tотменить / повторить рисование\nCtrl + N / O / S\tновый / открыть / сохранить проект\nCtrl + Shift + O\tоткрыть папку на просмотр\nB\tпанель проектов\nPgUp / PgDn\tпредыдущий / следующий ролик\nCtrl + Enter\tготово, следующий ролик\nCtrl + E\tэкспорт видео";
+    shortcuts: "Space\tplay / pause\n← / →\tprevious / next frame\nShift + ← / →\t±1 second\nHome / End\tstart / end\n1 / 2 / 3\tside by side / overlay / single\nW / X\twipe / difference\n↑ / ↓\topacity, wipe, gain\nO\tonion skin\n[ / ]\tprevious / next pair of versions\nS\tswap A and B\nL\tloop\nD\tdrawing on / off\nP / A / T / E\tpen / arrow / text / eraser\nCtrl + Z / Y\tundo / redo drawing\nCtrl + N / O / S\tnew / open / save project\nCtrl + Shift + O\topen a review folder\nB\tprojects panel\nPgUp / PgDn\tprevious / next clip\nCtrl + Enter\tdone, next clip\nCtrl + E\texport video",
+        "Пробел\tпуск / пауза\n← / →\tкадр назад / вперёд\nShift + ← / →\t±1 секунда\nHome / End\tв начало / в конец\n1 / 2 / 3\tрядом / наложение / одно\nW / X\tшторка / разница\n↑ / ↓\tпрозрачность, шторка, усиление\nO\tкалька\n[ / ]\tпредыдущая / следующая пара версий\nS\tпоменять A и B\nL\tповтор\nD\tрисование вкл. / выкл.\nP / A / T / E\tперо / стрелка / текст / ластик\nCtrl + Z / Y\tотменить / повторить рисование\nCtrl + N / O / S\tновый / открыть / сохранить проект\nCtrl + Shift + O\tоткрыть папку на просмотр\nB\tпанель проектов\nPgUp / PgDn\tпредыдущий / следующий ролик\nCtrl + Enter\tготово, следующий ролик\nCtrl + E\tэкспорт видео";
     drop_help: "Drop video files into the window: one goes to a free slot, two fill A and B. Drop a .duo file to open a project, a folder to review its clips.",
         "Видео можно перетащить в окно: один файл — в свободный слот, два — сразу в A и B. Файл .duo откроет проект, папка — её ролики на просмотр.";
     minimize: "Minimize", "Свернуть";
@@ -286,8 +286,8 @@ strings! {
     whats_new: "What's new", "Что нового";
     auto_update: "Check for updates at startup", "Проверять обновления при запуске";
     agents: "AI agents", "ИИ-агенты";
-    agents_text: "An AI agent (Claude Code, Codex and the like) can read your comments with their frames and screenshots, wait until you send them, reply with its own comments and reload the video after it renders a new version. It uses duo.exe, which comes with DuoPlayer.",
-        "ИИ-агент (Claude Code, Codex и подобные) может забирать ваши комментарии с привязкой к кадрам и скриншотами, ждать, пока вы их отправите, отвечать своими комментариями и перезагружать видео, когда отрендерит новую версию. Для этого у него есть duo.exe, который идёт вместе с DuoPlayer.";
+    agents_text: "An AI agent (Claude Code, Codex and the like) can read your comments with their frames and screenshots, wait until you send them, add its new render as the next version (shown as B next to the old one as A), mark the comments it fixed for you to accept, and reply. It uses duo.exe, which comes with DuoPlayer, from the command line or as an MCP server (duo mcp).",
+        "ИИ-агент (Claude Code, Codex и подобные) может забирать ваши комментарии с привязкой к кадрам и скриншотами, ждать, пока вы их отправите, добавлять свой новый рендер следующей версией (она встаёт в B, прежняя — в A), отмечать исправленные комментарии, чтобы вы их приняли, и отвечать. Для этого у него есть duo.exe, который идёт вместе с DuoPlayer: из командной строки или как MCP-сервер (duo mcp).";
     agents_port: "Waiting for agents at {}", "Ждёт агентов на {}";
     agents_off: "Agents cannot connect: turned off below.", "Агенты не могут подключиться: выключено ниже.";
     copy_agent: "Copy instructions for the agent", "Скопировать инструкцию для агента";
@@ -307,6 +307,38 @@ strings! {
     support_text: "DuoPlayer is free. If it saves you time at work, please consider a donation in crypto tokens: it keeps the project going.",
         "DuoPlayer бесплатен. Если он экономит вам время в работе, поддержите проект донатом в криптотокенах — это помогает ему развиваться.";
     support_addresses: "Donation addresses", "Адреса для донатов";
+
+    // Overlay modes, onion skin
+    blend_opacity_tip: "See-through: B over A (2)", "Сквозь: B поверх A (2)";
+    blend_wipe_tip: "Wipe: A on the left, B on the right of a line you drag (W)", "Шторка: A слева, B справа от линии, её можно двигать (W)";
+    blend_diff_tip: "Difference: black where the frames match, bright where they differ (X)", "Разница: чёрное там, где кадры совпадают, светлое — где отличаются (X)";
+    wipe_tip: "Drag the line to move the wipe (↑ / ↓)", "Потяните линию, чтобы сдвинуть шторку (↑ / ↓)";
+    gain: "Gain", "Усиление";
+    gain_tip: "Brightens small differences (↑ / ↓)", "Делает заметнее мелкие отличия (↑ / ↓)";
+    onion_tip: "Onion skin: ghosts of the frames before (red) and after (blue), while paused (O). Right click: how many", "Калька: призраки кадров до (красные) и после (синие) на паузе (O). Правый клик — сколько кадров";
+    onion_overlay_tip: "Onion skin works side by side and in the single view", "Калька работает в режимах «Рядом» и «Одно»";
+    onion_frames: "{} frames each side", "По {} кадра с каждой стороны";
+    onion_off: "Off", "Выключить";
+
+    // Versions
+    versions_tip: "The version shown: click to compare another one ([ / ] step through pairs)", "Показанная версия: нажмите, чтобы сравнить другую ([ / ] — листать пары)";
+    versions_in: "Versions — shown in {}", "Версии — показать в {}";
+    comments_short: "{} comm.", "комм.: {}";
+    add_version: "Add a version…", "Добавить версию…";
+    as_new_version: "As a new version", "Как новую версию";
+    as_new_version_tip: "Keep both: the new one is shown as B next to the one before it as A", "Сохранить обе: новая будет в B, предыдущая — в A";
+    new_version: "New version {}: on the right, the one before it on the left", "Новая версия {}: справа, предыдущая — слева";
+    n_open: "{} to fix", "к исправлению: {}";
+
+    // Comment states
+    state_open_tip: "To fix. Click when it is fine: accepted", "Нужно исправить. Нажмите, когда всё хорошо — принято";
+    state_fixed_tip: "Fixed by {} — check it. Click to accept", "Исправлено ({}) — проверьте. Нажмите, чтобы принять";
+    state_accepted_tip: "Accepted. Click to open it again", "Принято. Нажмите, чтобы вернуть в работу";
+    accept: "Accept", "Принять";
+    reopen: "Not fixed: open again", "Не исправлено — вернуть";
+    mark_fixed: "Mark as fixed", "Отметить исправленным";
+    replies: "Replies", "Ответы";
+    you: "you", "вы";
 }
 
 #[cfg(test)]

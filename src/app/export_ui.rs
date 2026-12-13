@@ -94,7 +94,7 @@ impl App {
             None if src > 0.0 => export::fps_fraction(src),
             None => (30, 1),
         };
-        export::Settings { mode: d.mode, opacity: self.opacity, height: d.height, fps, layers: d.layers, path }
+        export::Settings { mode: d.mode, opacity: self.opacity, blend: self.blend, wipe: self.wipe, gain: self.diff_gain, height: d.height, fps, layers: d.layers, path }
     }
 
     pub(super) fn poll_export(&mut self, ctx: &egui::Context) {

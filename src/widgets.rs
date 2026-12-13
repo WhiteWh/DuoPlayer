@@ -47,6 +47,12 @@ pub enum Icon {
     Single,
     Text,
     Library,
+    /// Overlay with a dividing line.
+    Wipe,
+    /// Overlay showing the difference.
+    Difference,
+    /// Ghosts of the neighbouring frames.
+    Onion,
 }
 
 fn tri(p: &Painter, pts: [Pos2; 3], color: Color32) {
@@ -142,6 +148,26 @@ pub fn paint_icon(p: &Painter, c: Pos2, s: f32, icon: Icon, color: Color32) {
             for y in [-0.38, 0.0, 0.38] {
                 p.line_segment([at(-0.72, y), at(-0.52, y)], thin);
             }
+        }
+        Icon::Wipe => {
+            let r = s * 0.12;
+            let frame = Rect::from_min_max(at(-0.95, -0.6), at(0.95, 0.6));
+            p.rect_filled(Rect::from_min_max(at(0.0, -0.6), at(0.95, 0.6)), r, color.gamma_multiply(0.35));
+            p.rect_stroke(frame, r, thin, StrokeKind::Middle);
+            p.line_segment([at(0.0, -0.85), at(0.0, 0.85)], thin);
+        }
+        Icon::Difference => {
+            p.circle_stroke(at(-0.3, 0.0), s * 0.6, thin);
+            p.circle_stroke(at(0.3, 0.0), s * 0.6, thin);
+            p.circle_filled(at(0.0, 0.0), s * 0.22, color);
+        }
+        Icon::Onion => {
+            let r = s * 0.12;
+            for (i, a) in [(0, 0.3), (1, 0.6)] {
+                let d = (i as f32 - 1.0) * 0.32;
+                p.rect_stroke(Rect::from_min_max(at(-0.95 - d, -0.6 + d * 0.5), at(0.35 - d, 0.6 + d * 0.5)), r, Stroke::new(thin.width, color.gamma_multiply(a)), StrokeKind::Middle);
+            }
+            p.rect_stroke(Rect::from_min_max(at(-0.35, -0.6), at(0.95, 0.6)), r, thin, StrokeKind::Middle);
         }
         Icon::Single => {
             p.rect_stroke(Rect::from_min_max(at(-0.95, -0.6), at(0.95, 0.6)), s * 0.12, thin, StrokeKind::Middle);
@@ -508,14 +534,15 @@ pub fn segmented(ui: &mut Ui, options: &[(Icon, &str, &str)], selected: &mut usi
         .collect();
     let widths: Vec<f32> = galleys.iter().map(|g| if g.size().x > 0.0 { g.size().x + 20.0 + 6.0 + 24.0 } else { 40.0 }).collect();
     let total = widths.iter().sum::<f32>() + pad * 2.0;
-    let (rect, _) = ui.allocate_exact_size(vec2(total, 34.0), Sense::hover());
+    let (rect, area) = ui.allocate_exact_size(vec2(total, 34.0), Sense::hover());
     ui.painter().rect_filled(rect, 9.0, Color32::from_rgb(0x0C, 0x0E, 0x13));
     let mut changed = false;
     let mut x = rect.left() + pad;
     for (i, ((icon, _, tip), galley)) in options.iter().zip(galleys).enumerate() {
         let seg = Rect::from_min_size(pos2(x, rect.top() + pad), vec2(widths[i], rect.height() - pad * 2.0));
         x += widths[i];
-        let resp = ui.interact(seg, ui.scope_id().with(("segment", i)), Sense::click());
+        // Ids from this control's own area: two of them can sit in one row.
+        let resp = ui.interact(seg, area.id.with(("segment", i)), Sense::click());
         let resp = resp.on_hover_text(*tip).on_hover_cursor(CursorIcon::PointingHand);
         let on = *selected == i;
         let p = ui.painter();

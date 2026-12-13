@@ -52,18 +52,46 @@ pub fn to_color_image(p: &Picture) -> ColorImage {
     ColorImage::new([p.width, p.height], px)
 }
 
+/// The fragment shader of one picture: NV12 to RGB, faded by `u_alpha` (premultiplied).
+const SINGLE_FS: &str = "uniform sampler2D u_y;\nuniform sampler2D u_uv;\nuniform mat3 u_mat;\n\
+uniform vec3 u_off;\nuniform float u_alpha;\nin vec2 v_tc;\nout vec4 f_color;\n\
+void main() {\n\
+  vec3 yuv = vec3(texture(u_y, v_tc).r, texture(u_uv, v_tc).rg) - u_off;\n\
+  vec3 rgb = clamp(u_mat * yuv, 0.0, 1.0);\n\
+  f_color = vec4(rgb * u_alpha, u_alpha);\n\
+}\n";
+
+/// Two pictures at once. Mode 0: how much they differ (times `u_gain`). Mode 1: the second
+/// as a ghost over the first, faded by `u_alpha` and tinted where it differs from it.
+/// `u_map*` place each picture in the drawn rect: tc = v_tc * map.xy + map.zw.
+const PAIR_FS: &str = "uniform sampler2D u_y0;\nuniform sampler2D u_uv0;\nuniform sampler2D u_y1;\nuniform sampler2D u_uv1;\n\
+uniform mat3 u_mat0;\nuniform mat3 u_mat1;\nuniform vec3 u_off0;\nuniform vec3 u_off1;\n\
+uniform vec4 u_map0;\nuniform vec4 u_map1;\nuniform int u_mode;\nuniform float u_gain;\n\
+uniform vec3 u_tint;\nuniform float u_alpha;\nin vec2 v_tc;\nout vec4 f_color;\n\
+float inside(vec2 t) { return step(0.0, t.x) * step(t.x, 1.0) * step(0.0, t.y) * step(t.y, 1.0); }\n\
+void main() {\n\
+  vec2 t0 = v_tc * u_map0.xy + u_map0.zw;\n\
+  vec2 t1 = v_tc * u_map1.xy + u_map1.zw;\n\
+  vec3 a = clamp(u_mat0 * (vec3(texture(u_y0, t0).r, texture(u_uv0, t0).rg) - u_off0), 0.0, 1.0) * inside(t0);\n\
+  vec3 b = clamp(u_mat1 * (vec3(texture(u_y1, t1).r, texture(u_uv1, t1).rg) - u_off1), 0.0, 1.0) * inside(t1);\n\
+  if (u_mode == 0) {\n\
+    f_color = vec4(clamp(abs(a - b) * u_gain, 0.0, 1.0), 1.0);\n\
+  } else {\n\
+    float d = clamp(length(a - b) * 3.0, 0.0, 1.0);\n\
+    float l = dot(b, vec3(0.299, 0.587, 0.114));\n\
+    vec3 c = mix(b, u_tint * (0.35 + l), 0.7 * d);\n\
+    f_color = vec4(c * u_alpha, u_alpha);\n\
+  }\n\
+}\n";
+
 struct Program {
     program: glow::Program,
     vao: glow::VertexArray,
-    u_y: Option<glow::UniformLocation>,
-    u_uv: Option<glow::UniformLocation>,
-    u_mat: Option<glow::UniformLocation>,
-    u_off: Option<glow::UniformLocation>,
-    u_alpha: Option<glow::UniformLocation>,
+    uniforms: std::collections::HashMap<&'static str, glow::UniformLocation>,
 }
 
 impl Program {
-    unsafe fn new(gl: &glow::Context) -> Result<Self, String> {
+    unsafe fn new(gl: &glow::Context, fs_body: &str, uniforms: &[&'static str]) -> Result<Self, String> {
         unsafe {
             let version = ShaderVersion::get(gl);
             if !matches!(version, ShaderVersion::Gl140 | ShaderVersion::Es300) {
@@ -77,15 +105,7 @@ impl Program {
                 "{header}in vec2 a_pos;\nin vec2 a_tc;\nout vec2 v_tc;\n\
                  void main() {{ gl_Position = vec4(a_pos, 0.0, 1.0); v_tc = a_tc; }}\n"
             );
-            let fs = format!(
-                "{header}uniform sampler2D u_y;\nuniform sampler2D u_uv;\nuniform mat3 u_mat;\n\
-                 uniform vec3 u_off;\nuniform float u_alpha;\nin vec2 v_tc;\nout vec4 f_color;\n\
-                 void main() {{\n\
-                   vec3 yuv = vec3(texture(u_y, v_tc).r, texture(u_uv, v_tc).rg) - u_off;\n\
-                   vec3 rgb = clamp(u_mat * yuv, 0.0, 1.0);\n\
-                   f_color = vec4(rgb * u_alpha, u_alpha);\n\
-                 }}\n"
-            );
+            let fs = format!("{header}{fs_body}");
             let program = gl.create_program()?;
             let mut shaders = Vec::new();
             for (kind, src) in [(glow::VERTEX_SHADER, vs), (glow::FRAGMENT_SHADER, fs)] {
@@ -134,15 +154,24 @@ impl Program {
             if err != glow::NO_ERROR {
                 return Err(format!("GL error 0x{err:X} while creating the video shader"));
             }
-            Ok(Self {
-                u_y: gl.get_uniform_location(program, "u_y"),
-                u_uv: gl.get_uniform_location(program, "u_uv"),
-                u_mat: gl.get_uniform_location(program, "u_mat"),
-                u_off: gl.get_uniform_location(program, "u_off"),
-                u_alpha: gl.get_uniform_location(program, "u_alpha"),
-                program,
-                vao,
-            })
+            let uniforms = uniforms.iter().filter_map(|&n| gl.get_uniform_location(program, n).map(|l| (n, l))).collect();
+            Ok(Self { program, vao, uniforms })
+        }
+    }
+
+    fn u(&self, name: &str) -> Option<&glow::UniformLocation> {
+        self.uniforms.get(name)
+    }
+
+    unsafe fn draw_quad(&self, gl: &glow::Context) {
+        unsafe {
+            gl.bind_vertex_array(Some(self.vao));
+            gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+            gl.bind_vertex_array(None);
+            for unit in [glow::TEXTURE3, glow::TEXTURE2, glow::TEXTURE1, glow::TEXTURE0] {
+                gl.active_texture(unit);
+                gl.bind_texture(glow::TEXTURE_2D, None);
+            }
         }
     }
 }
@@ -151,12 +180,35 @@ impl Program {
 #[derive(Default)]
 pub struct Gpu {
     program: Option<Result<Program, String>>,
+    /// For the difference and the ghosts; None when it failed (those are then left out).
+    pair: Option<Option<Program>>,
 }
 
 impl Gpu {
     /// The shader path failed: show pictures through egui textures instead.
     pub fn failed(&self) -> bool {
         matches!(self.program, Some(Err(_)))
+    }
+
+    fn program(&mut self, gl: &glow::Context) -> Option<&Program> {
+        if self.program.is_none() {
+            self.program = Some(unsafe { Program::new(gl, SINGLE_FS, &["u_y", "u_uv", "u_mat", "u_off", "u_alpha"]) });
+        }
+        self.program.as_ref()?.as_ref().ok()
+    }
+
+    fn pair(&mut self, gl: &glow::Context) -> Option<&Program> {
+        if self.pair.is_none() {
+            let names = [
+                "u_y0", "u_uv0", "u_y1", "u_uv1", "u_mat0", "u_mat1", "u_off0", "u_off1", "u_map0", "u_map1", "u_mode", "u_gain", "u_tint", "u_alpha",
+            ];
+            let p = unsafe { Program::new(gl, PAIR_FS, &names) };
+            if let Err(_e) = &p {
+                dlog!("pair shader: {_e}");
+            }
+            self.pair = Some(p.ok());
+        }
+        self.pair.as_ref()?.as_ref()
     }
 }
 
@@ -242,27 +294,29 @@ impl Surface {
         Ok(())
     }
 
-    unsafe fn draw(&self, gl: &glow::Context, prog: &Program, alpha: f32) {
-        let Some(planes) = self.planes.as_ref().filter(|p| p.valid) else { return };
-        let (m, off) = yuv_to_rgb(planes.color);
+    /// Binds the planes to texture units `unit`, `unit + 1`; returns their colour space.
+    unsafe fn bind(&self, gl: &glow::Context, unit: u32) -> Option<ColorSpace> {
+        let planes = self.planes.as_ref().filter(|p| p.valid)?;
         unsafe {
-            gl.use_program(Some(prog.program));
-            gl.active_texture(glow::TEXTURE1);
+            gl.active_texture(glow::TEXTURE0 + unit + 1);
             gl.bind_texture(glow::TEXTURE_2D, Some(planes.uv));
-            gl.active_texture(glow::TEXTURE0);
+            gl.active_texture(glow::TEXTURE0 + unit);
             gl.bind_texture(glow::TEXTURE_2D, Some(planes.y));
-            gl.uniform_1_i32(prog.u_y.as_ref(), 0);
-            gl.uniform_1_i32(prog.u_uv.as_ref(), 1);
-            gl.uniform_matrix_3_f32_slice(prog.u_mat.as_ref(), false, &m);
-            gl.uniform_3_f32(prog.u_off.as_ref(), off[0], off[1], off[2]);
-            gl.uniform_1_f32(prog.u_alpha.as_ref(), alpha);
-            gl.bind_vertex_array(Some(prog.vao));
-            gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
-            gl.bind_vertex_array(None);
-            gl.active_texture(glow::TEXTURE1);
-            gl.bind_texture(glow::TEXTURE_2D, None);
-            gl.active_texture(glow::TEXTURE0);
-            gl.bind_texture(glow::TEXTURE_2D, None);
+        }
+        Some(planes.color)
+    }
+
+    unsafe fn draw(&self, gl: &glow::Context, prog: &Program, alpha: f32) {
+        unsafe {
+            let Some(color) = self.bind(gl, 0) else { return };
+            let (m, off) = yuv_to_rgb(color);
+            gl.use_program(Some(prog.program));
+            gl.uniform_1_i32(prog.u("u_y"), 0);
+            gl.uniform_1_i32(prog.u("u_uv"), 1);
+            gl.uniform_matrix_3_f32_slice(prog.u("u_mat"), false, &m);
+            gl.uniform_3_f32(prog.u("u_off"), off[0], off[1], off[2]);
+            gl.uniform_1_f32(prog.u("u_alpha"), alpha);
+            prog.draw_quad(gl);
         }
     }
 }
@@ -272,16 +326,76 @@ pub fn paint(rect: Rect, surface: Arc<Mutex<Surface>>, gpu: Arc<Mutex<Gpu>>, alp
     let callback = egui_glow::CallbackFn::new(move |_info, painter| {
         let gl = painter.gl();
         let mut gpu = lock(&gpu);
-        if gpu.program.is_none() {
-            gpu.program = Some(unsafe { Program::new(gl) });
+        if gpu.program(gl).is_none() {
+            return;
         }
-        let Some(Ok(program)) = &gpu.program else { return };
         let mut s = lock(&surface);
         let uploaded = unsafe { s.upload(gl) };
         match uploaded {
-            Ok(()) => unsafe { s.draw(gl, program, alpha) },
+            Ok(()) => unsafe { s.draw(gl, gpu.program(gl).unwrap(), alpha) },
             // Treat upload failures like a missing shader path.
             Err(e) => gpu.program = Some(Err(e)),
+        }
+    });
+    egui::PaintCallback { rect, callback: Arc::new(callback) }
+}
+
+/// How two pictures are combined by [`paint_pair`].
+#[derive(Clone, Copy)]
+pub enum PairMode {
+    /// |first - second| times a gain.
+    Difference { gain: f32 },
+    /// The second as a ghost over the first.
+    Ghost { tint: [f32; 3], alpha: f32 },
+}
+
+/// Paint callback combining two pictures in `rect`; `rects` are where each one is on screen
+/// (they may differ in size; outside its own rect a picture is black).
+pub fn paint_pair(rect: Rect, surfaces: [Arc<Mutex<Surface>>; 2], rects: [Rect; 2], gpu: Arc<Mutex<Gpu>>, mode: PairMode) -> egui::PaintCallback {
+    let map = |r: Rect| [rect.width() / r.width().max(1.0), rect.height() / r.height().max(1.0), (rect.left() - r.left()) / r.width().max(1.0), (rect.top() - r.top()) / r.height().max(1.0)];
+    let maps = [map(rects[0]), map(rects[1])];
+    let callback = egui_glow::CallbackFn::new(move |_info, painter| {
+        let gl = painter.gl();
+        let mut gpu = lock(&gpu);
+        if gpu.program(gl).is_none() || gpu.pair(gl).is_none() {
+            return;
+        }
+        let prog = gpu.pair(gl).unwrap();
+        let mut a = lock(&surfaces[0]);
+        let mut b = lock(&surfaces[1]);
+        unsafe {
+            if a.upload(gl).is_err() || b.upload(gl).is_err() {
+                return;
+            }
+            let (Some(ca), Some(cb)) = (a.bind(gl, 0), b.bind(gl, 2)) else { return };
+            let (ma, oa) = yuv_to_rgb(ca);
+            let (mb, ob) = yuv_to_rgb(cb);
+            gl.use_program(Some(prog.program));
+            for (name, unit) in [("u_y0", 0), ("u_uv0", 1), ("u_y1", 2), ("u_uv1", 3)] {
+                gl.uniform_1_i32(prog.u(name), unit);
+            }
+            gl.uniform_matrix_3_f32_slice(prog.u("u_mat0"), false, &ma);
+            gl.uniform_matrix_3_f32_slice(prog.u("u_mat1"), false, &mb);
+            gl.uniform_3_f32(prog.u("u_off0"), oa[0], oa[1], oa[2]);
+            gl.uniform_3_f32(prog.u("u_off1"), ob[0], ob[1], ob[2]);
+            let [m0, m1] = maps;
+            gl.uniform_4_f32(prog.u("u_map0"), m0[0], m0[1], m0[2], m0[3]);
+            gl.uniform_4_f32(prog.u("u_map1"), m1[0], m1[1], m1[2], m1[3]);
+            match mode {
+                PairMode::Difference { gain } => {
+                    gl.uniform_1_i32(prog.u("u_mode"), 0);
+                    gl.uniform_1_f32(prog.u("u_gain"), gain);
+                    gl.uniform_1_f32(prog.u("u_alpha"), 1.0);
+                    gl.uniform_3_f32(prog.u("u_tint"), 1.0, 1.0, 1.0);
+                }
+                PairMode::Ghost { tint, alpha } => {
+                    gl.uniform_1_i32(prog.u("u_mode"), 1);
+                    gl.uniform_1_f32(prog.u("u_gain"), 1.0);
+                    gl.uniform_1_f32(prog.u("u_alpha"), alpha);
+                    gl.uniform_3_f32(prog.u("u_tint"), tint[0], tint[1], tint[2]);
+                }
+            }
+            prog.draw_quad(gl);
         }
     });
     egui::PaintCallback { rect, callback: Arc::new(callback) }

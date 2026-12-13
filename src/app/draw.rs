@@ -5,7 +5,7 @@ use eframe::egui::{self, Color32, CornerRadius, CursorIcon, Frame, Id, Margin, P
 
 use super::App;
 use crate::i18n::fill;
-use crate::layers::{Layer, Mark, TEXT_BG_ALPHA, TEXT_PAD, TEXT_RADIUS, Tool};
+use crate::layers::{Layer, Mark, State, TEXT_BG_ALPHA, TEXT_PAD, TEXT_RADIUS, Tool};
 use crate::project::ViewMode;
 use crate::theme::*;
 use crate::widgets::{self, Icon};
@@ -176,6 +176,20 @@ impl LayersState {
 
     fn get(&self, id: u64) -> Option<&Layer> {
         self.list.iter().find(|l| l.id == id)
+    }
+
+    /// Forgets undo and the layer being worked on: the layers on screen were swapped for
+    /// others (another version).
+    pub(super) fn forget_history(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
+        self.active = None;
+        self.stroke = None;
+        self.drag = None;
+        self.edit = None;
+        self.text_edit = None;
+        self.text_drag = None;
+        self.text_sel = None;
     }
 }
 
@@ -389,7 +403,7 @@ impl App {
             Target::New { from, to } => {
                 let id = self.layers.next_id;
                 self.layers.next_id += 1;
-                self.layers.list.push(Layer { id, slot, name: String::new(), from, to, visible: true, marks: Vec::new(), author: String::new() });
+                self.layers.list.push(Layer::new(id, slot, from, to));
                 self.layers.scroll_to = Some(id);
                 Some(id)
             }
@@ -662,6 +676,41 @@ enum RowAction {
     Visible(bool),
     Clear,
     Delete,
+    State(State),
+}
+
+/// Where a remark is: a ring (to fix), a blue ring with a dot (fixed, to check), a green tick
+/// (accepted). A click accepts it, or opens it again.
+fn state_button(ui: &mut Ui, rect: Rect, layer: &Layer, tr: &crate::i18n::Tr, replies: &[String]) -> Option<State> {
+    let resp = ui.interact(rect, Id::unique(("layer-state", layer.id)), Sense::click());
+    let p = ui.painter();
+    if resp.hovered() {
+        p.rect_filled(rect, 5.0, FIELD_HOVER);
+    }
+    let c = rect.center();
+    match layer.state {
+        State::Open => {
+            p.circle_stroke(c, 5.5, Stroke::new(1.4, if resp.hovered() { TEXT } else { TEXT_DIM }));
+        }
+        State::Fixed => {
+            p.circle_stroke(c, 5.5, Stroke::new(1.6, ACCENT));
+            p.circle_filled(c, 2.6, ACCENT);
+        }
+        State::Accepted => {
+            p.add(Shape::line(vec![c + vec2(-5.0, 0.0), c + vec2(-1.5, 3.5), c + vec2(5.0, -4.0)], Stroke::new(2.0, SUCCESS)));
+        }
+    }
+    let who = layer.replies.iter().rev().find(|r| !r.author.is_empty()).map_or("agent", |r| r.author.as_str());
+    let mut tip = match layer.state {
+        State::Open => tr.state_open_tip.to_owned(),
+        State::Fixed => fill(tr.state_fixed_tip, &[&who]),
+        State::Accepted => tr.state_accepted_tip.to_owned(),
+    };
+    if !replies.is_empty() {
+        tip = format!("{tip}\n\n{}", replies.join("\n"));
+    }
+    let clicked = resp.on_hover_text(tip).on_hover_cursor(CursorIcon::PointingHand).clicked();
+    clicked.then_some(if layer.state == State::Accepted { State::Open } else { State::Accepted })
 }
 
 impl App {
@@ -803,7 +852,7 @@ impl App {
         self.layers.checkpoint();
         let id = self.layers.next_id;
         self.layers.next_id += 1;
-        self.layers.list.push(Layer { id, slot, name: String::new(), from: frame, to, visible: true, marks: Vec::new(), author: String::new() });
+        self.layers.list.push(Layer::new(id, slot, frame, to));
         self.layers.active = Some(id);
         self.layers.scroll_to = Some(id);
         self.layers.list_open = true;
@@ -972,11 +1021,17 @@ impl App {
         let text_color = if layer.visible { TEXT } else { TEXT_FAINT };
         p.galley(pos2(left.left() + 26.0, cy - name_g.size().y / 2.0), name_g, text_color);
         p.galley(pos2(left.left() + 34.0 + nw, cy - range_g.size().y / 2.0), range_g, TEXT_FAINT);
-        let name_rect = Rect::from_min_max(pos2(left.left(), row.top()), pos2(left.right() - 52.0, row.bottom()));
+        let name_rect = Rect::from_min_max(pos2(left.left(), row.top()), pos2(left.right() - 76.0, row.bottom()));
         let name_resp = ui.interact(name_rect, Id::unique(("layer-name", id)), Sense::click());
         if name_resp.clicked() {
             self.layers.active = Some(id);
         }
+        let replies: Vec<String> = layer
+            .replies
+            .iter()
+            .map(|r| format!("{}: {}", if r.author.is_empty() { tr.you } else { r.author.as_str() }, r.text))
+            .collect();
+        let name_resp = if replies.is_empty() { name_resp } else { name_resp.on_hover_text(format!("{}\n{}", tr.replies, replies.join("\n"))) };
 
         let mut action: Option<RowAction> = None;
         let trash = Rect::from_center_size(pos2(left.right() - 12.0, cy), vec2(22.0, 22.0));
@@ -984,6 +1039,10 @@ impl App {
         let (icon, tip) = if layer.visible { (Icon::Eye, tr.hide_layer) } else { (Icon::EyeOff, tr.show_layer) };
         if mini_button(ui, eye, ("layer-eye", id), icon, tip) {
             action = Some(RowAction::Visible(!layer.visible));
+        }
+        let state_r = eye.translate(vec2(-24.0, 0.0));
+        if let Some(s) = state_button(ui, state_r, &layer, tr, &replies) {
+            action = Some(RowAction::State(s));
         }
         if mini_button(ui, trash, ("layer-trash", id), Icon::Trash, tr.delete_layer) {
             action = Some(RowAction::Delete);
@@ -1012,6 +1071,12 @@ impl App {
                     action = Some(RowAction::Clear);
                 }
                 ui.separator();
+                for (state, label) in [(State::Accepted, tr.accept), (State::Fixed, tr.mark_fixed), (State::Open, tr.reopen)] {
+                    if layer.state != state && widgets::menu_item(ui, None, label, "", false).clicked() {
+                        action = Some(RowAction::State(state));
+                    }
+                }
+                ui.separator();
                 if widgets::menu_item(ui, Some(Icon::Trash), tr.delete_layer, "", false).clicked() {
                     action = Some(RowAction::Delete);
                 }
@@ -1037,6 +1102,7 @@ impl App {
                         RowAction::Range(a, b) => (l.from, l.to) = (a, b),
                         RowAction::Visible(v) => l.visible = v,
                         RowAction::Clear => l.marks.clear(),
+                        RowAction::State(s) => l.set_state(s),
                         RowAction::Delete => {}
                     }
                 }

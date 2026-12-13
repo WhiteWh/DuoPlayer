@@ -130,8 +130,9 @@ impl App {
     /// the session.
     pub(super) fn linked_data(&self, dir: Option<&Path>) -> ProjectData {
         let mut data = self.project_data();
-        for (i, s) in data.slots.iter_mut().enumerate() {
-            let (Some(s), Some(MediaSource::File(p))) = (s, &self.slots[i].source) else { continue };
+        let sources = self.all_sources();
+        for (s, src) in data.videos_mut().zip(&sources) {
+            let (Some(s), Some(MediaSource::File(p))) = (s, src) else { continue };
             let linked = match dir {
                 Some(d) => project::linked_slot(p, d),
                 None => project::linked_slot(p, p.parent().unwrap_or(Path::new("."))),
@@ -227,10 +228,11 @@ impl App {
                 self.open_project_file(path, false, ctx);
             }
             None => {
-                let sources = self.library.ws.as_ref().unwrap().sources(&item);
+                let ws = self.library.ws.as_ref().unwrap();
+                let (sources, pool) = (ws.sources(&item), ws.pool_sources(&item));
                 self.new_project();
                 if let Some(data) = item.data.clone() {
-                    self.apply_project(data, sources, ctx);
+                    self.apply_project(data, sources, pool, ctx);
                 }
                 self.project.path = None;
                 self.project.saved = Some(self.snapshot());
@@ -356,15 +358,34 @@ impl App {
             if let Some(bytes) = ws.pending() {
                 let _ = self.library.writer.0.send((ws.file(), bytes));
             }
+            let mut held = Vec::new();
             if self.library.last_scan.is_none_or(|t| now - t >= SCAN_EVERY) {
                 self.library.last_scan = Some(now);
-                ws.scan();
-                self.library.previews.clear();
+                // A new version of the clip on screen is added here, where its state is.
+                let hold = ws.current.filter(|c| ws.get(*c).is_some_and(|i| i.data.is_some()));
+                let (added, h) = ws.scan(hold);
+                held = h;
+                if added {
+                    self.library.previews.clear();
+                }
             }
             ctx.request_repaint_after(SCAN_EVERY);
+            for (_, path) in held {
+                self.version_arrived(MediaSource::File(path), "", ctx);
+            }
         }
 
         self.watch_files(ctx);
+    }
+
+    /// A new version of the video on screen: shown next to the one before it, and said so.
+    pub(super) fn version_arrived(&mut self, source: MediaSource, author: &str, ctx: &egui::Context) -> String {
+        let label = self.add_version(source, author, None, ctx);
+        self.store_item();
+        let tr = self.tr();
+        self.library.notice = Some((fill(tr.new_version, &[&label]), Instant::now()));
+        self.library.previews.clear();
+        label
     }
 
     /// Whether saving the project only writes its description: its videos are linked, or
@@ -372,7 +393,7 @@ impl App {
     fn quick_save(&self) -> bool {
         let Some(target) = &self.project.path else { return false };
         let same = |a: &Path| std::fs::canonicalize(a).ok() == std::fs::canonicalize(target).ok();
-        self.slots.iter().all(|s| match &s.source {
+        self.all_sources().iter().all(|s| match s {
             None => true,
             Some(MediaSource::File(_)) => !self.project.embedded,
             Some(MediaSource::Region { file, .. }) => self.project.embedded && same(file),
@@ -431,7 +452,8 @@ impl App {
             Session::Project(p) if p.is_file() => self.open_project(p, ctx),
             Session::Untitled(data) => {
                 let sources = data.slots.each_ref().map(|s| s.as_ref().map(|s| project::resolve_in(Path::new("."), s)));
-                self.apply_project(data, sources, ctx);
+                let pool = data.versions.iter().map(|v| v.video.as_ref().map(|s| project::resolve_in(Path::new("."), s))).collect();
+                self.apply_project(data, sources, pool, ctx);
                 // Not saved anywhere but the session: still asks before it is replaced.
                 self.project.saved = None;
             }
@@ -633,7 +655,15 @@ impl App {
         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click());
         let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
         // Live numbers for the item on screen.
-        let comments = if current && item.data.is_some() { self.layers.list.len() } else { item.comments() };
+        let (comments, open) = if current && item.data.is_some() {
+            let live = self.layers.list.iter().chain(self.versions.iter().flat_map(|v| v.layers.iter()));
+            live.fold((0, 0), |(n, o), l| (n + 1, o + (l.state == crate::layers::State::Open) as usize))
+        } else {
+            item.comments()
+        };
+        let pool = if current && item.data.is_some() { &self.versions[..] } else { item.data.as_ref().map_or(&[][..], |d| &d.versions[..]) };
+        // The newest version's label, when there are several.
+        let newest = (pool.len() > 1).then(|| pool.last().map(|v| v.label.chars().take(6).collect::<String>())).flatten();
         let missing = preview.as_ref().is_some_and(|s| matches!(s, MediaSource::File(p) if !p.is_file())) || preview.is_none();
         let thumbs = self.thumbs(ctx);
         let shot = preview.as_ref().filter(|_| !missing).and_then(|s| thumbs.get(s).map(|(t, i)| (t.id(), t.resolution_vec2(), i.duration)));
@@ -654,7 +684,12 @@ impl App {
             let icon = if missing || failed { Icon::Close } else { Icon::Play };
             widgets::paint_icon(p, tr_rect.center(), 7.0, icon, TEXT_FAINT);
         }
-        if item.data.as_ref().is_some_and(|d| d.slots[1].is_some()) {
+        if let Some(label) = newest {
+            let g = p.layout_no_wrap(label, semibold(10.0), TEXT);
+            let b = Rect::from_min_size(tr_rect.left_bottom() + vec2(4.0, -18.0), vec2((g.size().x + 10.0).max(30.0), 14.0));
+            p.rect_filled(b, 4.0, egui::Color32::from_black_alpha(190));
+            p.galley(b.center() - g.size() / 2.0, g, TEXT);
+        } else if item.data.as_ref().is_some_and(|d| d.slots[1].is_some()) {
             let b = Rect::from_min_size(tr_rect.left_bottom() + vec2(4.0, -18.0), vec2(30.0, 14.0));
             p.rect_filled(b, 4.0, egui::Color32::from_black_alpha(190));
             p.text(b.center(), Align2::CENTER_CENTER, "A|B", semibold(10.0), TEXT);
@@ -671,6 +706,8 @@ impl App {
         }
         if missing {
             parts.push(tr.file_missing.to_owned());
+        } else if open > 0 {
+            parts.push(fill(tr.n_open, &[&open]));
         } else if comments == 1 {
             parts.push(tr.one_comment.to_owned());
         } else if comments > 1 {

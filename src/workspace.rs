@@ -76,8 +76,10 @@ pub struct Item {
 }
 
 impl Item {
-    pub fn comments(&self) -> usize {
-        self.data.as_ref().map_or(0, |d| d.layers.len())
+    /// Comments on every version, and how many of them are still to fix.
+    pub fn comments(&self) -> (usize, usize) {
+        let Some(d) = &self.data else { return (0, 0) };
+        (d.all_layers().count(), d.all_layers().filter(|l| l.state == crate::layers::State::Open).count())
     }
 }
 
@@ -131,8 +133,34 @@ fn list(dir: &Path) -> Vec<PathBuf> {
             }
         }
     }
-    out.sort_by_key(|p| p.display().to_string().to_lowercase());
+    out.sort_by_key(|p| natural(&p.display().to_string()));
     out
+}
+
+/// Sorts numbers by value: "v2" before "v10".
+fn natural(s: &str) -> String {
+    let mut out = String::new();
+    let mut digits = String::new();
+    for c in s.to_lowercase().chars().chain(std::iter::once('\0')) {
+        if c.is_ascii_digit() {
+            digits.push(c);
+            continue;
+        }
+        if !digits.is_empty() {
+            out.push_str(&format!("{:0>12}", digits));
+            digits.clear();
+        }
+        if c != '\0' {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The shot a video is of, for grouping its versions: its folder and name without "_v3".
+fn shot_key(p: &Path) -> String {
+    let base = project::version_of(p).map(|(b, _)| b).or_else(|| p.file_stem().map(|s| s.to_string_lossy().into_owned())).unwrap_or_default();
+    key(&p.with_file_name(base))
 }
 
 impl Workspace {
@@ -156,7 +184,7 @@ impl Workspace {
             current: saved.as_ref().and_then(|f| f.current),
             written: saved,
         };
-        ws.scan();
+        ws.scan(None);
         Ok(ws)
     }
 
@@ -171,7 +199,7 @@ impl Workspace {
             out.push(key(&self.folder.join(p)));
         }
         if let Some(d) = &item.data {
-            for s in d.slots.iter().flatten() {
+            for s in d.videos().flatten() {
                 if let MediaSource::File(p) = project::resolve_in(&self.folder, s) {
                     out.push(key(&p));
                 }
@@ -183,26 +211,72 @@ impl Workspace {
         out
     }
 
-    /// Adds the videos and projects that appeared in the folder. Returns whether any did.
-    pub fn scan(&mut self) -> bool {
+    /// Adds the videos and projects that appeared in the folder. A new version of a video
+    /// ("walk_v3" next to "walk_v2") goes into the item of that video; for the item `hold`
+    /// (on screen, its state is in the app) it is returned instead. Returns whether anything
+    /// was added, and the held versions.
+    pub fn scan(&mut self, hold: Option<u64>) -> (bool, Vec<(u64, PathBuf)>) {
         let known: std::collections::HashSet<String> = self.items.iter().flat_map(|i| self.uses(i)).collect();
         let mut added = false;
+        let mut held = Vec::new();
         for p in list(&self.folder) {
             if known.contains(&key(&p)) || p.file_name().is_some_and(|n| n == FILE_NAME) {
                 continue;
             }
+            if is_video(&p) && project::version_of(&p).is_some() {
+                if let Some(id) = self.shot_item(&p) {
+                    if Some(id) == hold {
+                        held.push((id, p));
+                    } else {
+                        self.add_version(id, &p, "");
+                    }
+                    added = true;
+                    continue;
+                }
+            }
             let rel = project::relative_to(&p, &self.folder).unwrap_or_else(|| p.clone());
-            let name = rel.with_extension("").display().to_string().replace('\\', "/");
             let id = self.next_id();
             let item = if is_project(&p) {
+                let name = rel.with_extension("").display().to_string().replace('\\', "/");
                 Item { id, name, status: Status::New, project: Some(rel.display().to_string()), data: None, added_by: String::new(), hidden: false }
             } else {
+                // Named after the shot, not the version ("walk", not "walk_v1").
+                let base = project::version_of(&p).map(|(b, _)| b);
+                let name = match base {
+                    Some(b) => rel.with_file_name(b).display().to_string(),
+                    None => rel.with_extension("").display().to_string(),
+                }
+                .replace('\\', "/");
                 Item { id, name, status: Status::New, project: None, data: Some(single(&p, &self.folder)), added_by: String::new(), hidden: false }
             };
             self.items.push(item);
             added = true;
         }
-        added
+        (added, held)
+    }
+
+    /// The item whose videos are versions of the same shot as `p`.
+    fn shot_item(&self, p: &Path) -> Option<u64> {
+        let shot = shot_key(p);
+        self.items.iter().rev().find_map(|i| {
+            let d = i.data.as_ref()?;
+            let same = d.videos().flatten().any(|s| match project::resolve_in(&self.folder, s) {
+                MediaSource::File(f) => shot_key(&f) == shot,
+                MediaSource::Region { .. } => false,
+            });
+            same.then_some(i.id)
+        })
+    }
+
+    /// Adds a version to an item that is not on screen: shown as B, next to the one before it
+    /// as A; the item is to review again. Returns the version's label.
+    pub fn add_version(&mut self, id: u64, video: &Path, by: &str) -> Option<String> {
+        let folder = self.folder.clone();
+        let item = self.get_mut(id)?;
+        let data = item.data.as_mut()?;
+        let v = data.add_version(project::linked_slot(video, &folder), by);
+        item.status = Status::New;
+        data.versions.iter().find(|x| x.id == v).map(|x| x.label.clone())
     }
 
     /// Adds an item of one or two videos (A, B).
@@ -242,17 +316,29 @@ impl Workspace {
         }
     }
 
+    /// Where an item's versions not on screen are (as `ProjectData::versions`).
+    pub fn pool_sources(&self, item: &Item) -> Vec<Option<MediaSource>> {
+        match &item.data {
+            Some(d) => d.versions.iter().map(|v| v.video.as_ref().map(|s| project::resolve_in(&self.folder, s))).collect(),
+            None => Vec::new(),
+        }
+    }
+
     /// The project file of an item that has one.
     pub fn project_path(&self, item: &Item) -> Option<PathBuf> {
         item.project.as_ref().map(|p| project::normalize(&self.folder.join(p)))
     }
 
-    /// The video to show for an item in the list: A, else B, whichever is there.
+    /// The video to show for an item in the list: the newest version, else A, else B,
+    /// whichever is there.
     pub fn preview(&self, item: &Item) -> Option<MediaSource> {
-        let sources = match self.project_path(item) {
+        let mut sources = match self.project_path(item) {
             Some(p) => project::load(&p).ok()?.sources,
             None => self.sources(item),
         };
+        if item.data.as_ref().is_some_and(|d| !d.versions.is_empty()) {
+            sources.reverse();
+        }
         let found = |s: &&MediaSource| match s {
             MediaSource::File(p) => p.is_file(),
             MediaSource::Region { .. } => true,
@@ -320,6 +406,22 @@ mod tests {
         assert_eq!(ws.get(1).unwrap().status, Status::Done);
         assert_eq!(ws.get(pair).unwrap().name, "a vs b");
         assert_eq!(ws.items.last().unwrap().name, "d");
+
+        // Versions of a shot go into one item: shown as the newest two.
+        for f in ["walk_v1.mp4", "walk_v2.mp4", "walk_v10.mp4", "shots/walk_v3.mp4"] {
+            std::fs::write(dir.join(f), b"x").unwrap();
+        }
+        let mut ws = Workspace::open(&dir).unwrap();
+        let walk = ws.items.iter().find(|i| i.name == "walk").unwrap().clone();
+        let d = walk.data.as_ref().unwrap();
+        let labels: Vec<&str> = d.versions.iter().map(|v| v.label.as_str()).collect();
+        assert_eq!(labels, ["v1", "v2", "v10"]);
+        assert_eq!((d.shown_label(0), d.shown_label(1)), (Some("v2"), Some("v10")));
+        assert!(ws.items.iter().any(|i| i.name == "shots/walk"), "another folder, another shot");
+        // On screen: the new version is handed over instead.
+        std::fs::write(dir.join("walk_v11.mp4"), b"x").unwrap();
+        let (_, held) = ws.scan(Some(walk.id));
+        assert_eq!(held, vec![(walk.id, dir.join("walk_v11.mp4"))]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
