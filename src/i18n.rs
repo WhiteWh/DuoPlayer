@@ -352,6 +352,30 @@ strings! {
     view_mirrored: "Mirrored", "Отражено";
     view_gray: "Grey", "Ч/б";
     view_reset_tip: "Wheel: zoom; middle button (or left, zoomed in): move. Click: back to the plain picture (Z: fit)", "Колесо — масштаб, средняя кнопка (или левая при увеличении) — сдвиг. Нажмите, чтобы вернуть обычный вид (Z — вписать)";
+    // Title screen
+    welcome_tagline: "Compare two videos frame by frame, comment on them, and fix them together with an AI agent.",
+        "Сравнивайте два видео кадр за кадром, комментируйте и правьте их вместе с ИИ-агентом.";
+    welcome_text: "Side by side, one over the other, with a wipe or as the difference of the two: for animation renders, takes, encodes and edits. Comments are drawn right on the frames, each on its own range of frames.",
+        "Рядом, одно поверх другого, шторкой или разницей кадров — для рендеров анимации, дублей, кодировок и монтажа. Комментарии рисуются прямо на кадрах, каждый на своём отрезке.";
+    welcome_how: "How to use it", "Как пользоваться";
+    welcome_open_title: "Open", "Откройте";
+    welcome_open_text: "Drop one or two videos into the window, an image sequence, or a whole folder of clips.",
+        "Перетащите в окно одно или два видео, секвенцию картинок или целую папку с роликами.";
+    welcome_compare_title: "Compare", "Сравните";
+    welcome_compare_text: "1 / 2 / 3: side by side, overlay, single. W: wipe, X: difference. Space plays, ← → step frame by frame.",
+        "1 / 2 / 3 — рядом, наложение, одно видео. W — шторка, X — разница. Пробел — играть, ← → — по кадру.";
+    welcome_comment_title: "Comment", "Прокомментируйте";
+    welcome_comment_text: "Turn on drawing (D) and draw or write on the frame. Each comment stays on its range of frames.",
+        "Включите рисование (D) и рисуйте или пишите прямо на кадре. Комментарий живёт на своём отрезке кадров.";
+    welcome_agent_title: "Fix with an agent", "Правьте с агентом";
+    welcome_agent_text: "In Help, copy the instructions for your agent, then press Send to agent. Its fix comes back as the next version, next to the one before.",
+        "В справке скопируйте инструкцию для агента, потом нажмите «Отправить агенту». Исправление придёт следующей версией рядом с прежней.";
+    welcome_help: "All keys and help: the ? button at the top right.", "Все клавиши и справка — кнопка ? справа вверху.";
+    welcome_start: "Start", "Начать";
+    welcome_open_video: "Open a video…", "Открыть видео…";
+    welcome_open_folder: "Open a folder…", "Открыть папку…";
+    tokens_label: "To the author, for tokens", "Автору на токены";
+    tokens_soon: "the address is coming soon", "адрес скоро появится";
 }
 
 #[cfg(test)]

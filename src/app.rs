@@ -8,6 +8,7 @@ mod export_ui;
 mod library;
 mod project_ui;
 mod versions;
+mod welcome;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -227,6 +228,8 @@ pub struct App {
     /// Start the new version once the window closes.
     restart: bool,
     help_open: bool,
+    /// The title screen, shown at every start.
+    welcome_open: bool,
     /// When the agent instructions or an address were copied, to say so.
     copied: Option<(&'static str, Instant)>,
     /// A message box: title and text.
@@ -356,6 +359,7 @@ impl App {
             updater: Default::default(),
             restart: false,
             help_open: false,
+            welcome_open: true,
             copied: None,
             message: None,
             ctx: cc.egui_ctx.clone(),
@@ -367,6 +371,8 @@ impl App {
         let scripted = app.script.is_some();
         #[cfg(not(debug_assertions))]
         let scripted = false;
+        // Scripted runs see it only when asked to, so that they reach the app.
+        app.welcome_open = !scripted || std::env::var_os("DUO_WELCOME").is_some();
         if !app.settings.api_off {
             app.agent.api = crate::api::Api::start(&cc.egui_ctx);
         }
@@ -415,6 +421,7 @@ impl App {
         self.pending_drop.is_some()
             || self.message.is_some()
             || self.help_open
+            || self.welcome_open
             || self.project.modal_open()
             || self.export.modal_open()
     }
@@ -495,6 +502,9 @@ impl App {
 
     fn handle_drops(&mut self, ctx: &egui::Context) {
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
+        if !dropped.is_empty() {
+            self.welcome_open = false;
+        }
         if let Some(d) = dropped.iter().find(|p| p.is_dir()) {
             self.request(After::OpenFolder(d.clone()), ctx);
             return;
@@ -1058,6 +1068,7 @@ impl eframe::App for App {
         self.export_modals(&ctx);
         self.message_box(&ctx);
         self.help_window(&ctx);
+        self.welcome_window(&ctx);
         self.chrome.edge_cursor(&ctx);
 
         let after = (self.t, self.playing, self.slots.each_ref().map(|s| (s.start, s.end, s.speed)));

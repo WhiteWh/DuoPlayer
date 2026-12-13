@@ -191,7 +191,7 @@ impl App {
         }
     }
 
-    fn just_copied(&self, key: &str) -> bool {
+    pub(super) fn just_copied(&self, key: &str) -> bool {
         self.copied.is_some_and(|(k, t)| k == key && t.elapsed() < Duration::from_secs(2))
     }
 
