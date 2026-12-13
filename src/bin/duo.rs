@@ -133,7 +133,18 @@ fn start_app(files: &[String]) -> Result<Conn, String> {
     if app_running() {
         return Err(AGENTS_OFF.into());
     }
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("DuoPlayer.exe");
+    let mut exe = std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("DuoPlayer.exe");
+    if !exe.exists() {
+        // Where DuoPlayer last ran from (it writes this on start).
+        let recorded = std::env::var_os("APPDATA")
+            .and_then(|a| std::fs::read(PathBuf::from(a).join("DuoPlayer").join("location.json")).ok())
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .and_then(|v| v["app"].as_str().map(PathBuf::from))
+            .filter(|p| p.is_file());
+        if let Some(p) = recorded {
+            exe = p;
+        }
+    }
     if !exe.exists() {
         return Err(format!("{NOT_RUNNING}. DuoPlayer.exe is not next to duo.exe, so duo cannot start it"));
     }

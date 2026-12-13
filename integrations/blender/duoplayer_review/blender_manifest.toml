@@ -1,0 +1,17 @@
+schema_version = "1.0.0"
+
+id = "duoplayer_review"
+version = "1.0.0"
+name = "DuoPlayer Review"
+tagline = "Review renders in DuoPlayer, get its comments back as markers"
+maintainer = "WhiteWh"
+type = "add-on"
+website = "https://github.com/WhiteWh/DuoPlayer"
+tags = ["Animation", "Render", "Pipeline"]
+
+blender_version_min = "4.2.0"
+license = ["SPDX:GPL-3.0-or-later"]
+platforms = ["windows-x64"]
+
+[permissions]
+files = "Reads the rendered files and runs DuoPlayer's duo.exe"

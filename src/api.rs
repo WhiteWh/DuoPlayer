@@ -45,6 +45,24 @@ pub fn info_file() -> Option<PathBuf> {
     Some(PathBuf::from(base).join("DuoPlayer").join("api.json"))
 }
 
+/// Records where DuoPlayer is, for plug-ins of other programs (Blender, ComfyUI) to find
+/// duo.exe and start it: %APPDATA%\DuoPlayer\location.json. Release builds only.
+pub fn write_location() {
+    if cfg!(debug_assertions) {
+        return;
+    }
+    let (Some(base), Ok(exe)) = (std::env::var_os("APPDATA"), std::env::current_exe()) else { return };
+    let dir = PathBuf::from(base).join("DuoPlayer");
+    let _ = std::fs::create_dir_all(&dir);
+    let duo = exe.with_file_name("duo.exe");
+    let info = json!({
+        "app": exe.display().to_string(),
+        "duo": duo.is_file().then(|| duo.display().to_string()),
+        "version": crate::update::VERSION,
+    });
+    let _ = crate::workspace::write_atomic(&dir.join("location.json"), &serde_json::to_vec_pretty(&info).unwrap_or_default());
+}
+
 /// A comment an agent adds.
 #[derive(Clone, Debug, Deserialize)]
 pub struct NewComment {

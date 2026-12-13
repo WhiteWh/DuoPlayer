@@ -178,7 +178,7 @@ fn natural(s: &str) -> String {
 /// The shot a video is of, for grouping its versions: its folder and name without "_v3". The
 /// name of a sequence in a folder of its own (`walk_v2/0001.png`) is the folder's.
 fn shot_key(p: &Path) -> String {
-    let base = project::version_of(p).map(|(b, _)| b).or_else(|| sequence::stem(p)).unwrap_or_default();
+    let base = project::shot_name(p);
     let p = if sequence::by_folder(p) { p.parent().unwrap_or(p) } else { p };
     key(&p.with_file_name(base))
 }
@@ -261,13 +261,8 @@ impl Workspace {
                 Item { id, name, status: Status::New, project: Some(rel.display().to_string()), data: None, added_by: String::new(), hidden: false }
             } else {
                 // Named after the shot, not the version ("walk", not "walk_v1").
-                let base = project::version_of(&p).map(|(b, _)| b);
                 let rel = if sequence::by_folder(&p) { rel.parent().map_or(rel.clone(), Path::to_path_buf) } else { rel };
-                let name = match base.or_else(|| sequence::stem(&p).filter(|_| sequence::is_frame(&p))) {
-                    Some(b) => rel.with_file_name(b).display().to_string(),
-                    None => rel.with_extension("").display().to_string(),
-                }
-                .replace('\\', "/");
+                let name = rel.with_file_name(project::shot_name(&p)).display().to_string().replace('\\', "/");
                 Item { id, name, status: Status::New, project: None, data: Some(single(&p, &self.folder)), added_by: String::new(), hidden: false }
             };
             self.items.push(item);

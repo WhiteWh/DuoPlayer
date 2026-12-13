@@ -1,0 +1,17 @@
+[project]
+name = "comfyui-duoplayer"
+description = "Send generated frames to DuoPlayer as the next version of a shot, next to the one before; read the reviewer's comments and the frame they drew on back into the graph."
+version = "1.0.0"
+license = { text = "GPL-3.0-or-later" }
+requires-python = ">=3.10"
+dependencies = []
+
+[project.urls]
+Repository = "https://github.com/WhiteWh/DuoPlayer"
+Documentation = "https://github.com/WhiteWh/DuoPlayer/tree/main/integrations/comfyui"
+"Bug Tracker" = "https://github.com/WhiteWh/DuoPlayer/issues"
+
+[tool.comfy]
+PublisherId = "whitewh"
+DisplayName = "DuoPlayer"
+Icon = "https://raw.githubusercontent.com/WhiteWh/DuoPlayer/main/docs/icon.png"

@@ -8,7 +8,7 @@ DuoPlayer is portable: there is nothing to install. Decoding is done by Windows 
 
 ## Download
 
-Get `DuoPlayer.exe` from the [latest release](https://github.com/WhiteWh/DuoPlayer/releases/latest) and run it. Put `duo.exe` from the same release next to it if you work with AI agents. The zip has both, with this README and the license. For Claude Code and Claude Desktop there is a plugin and an MCP bundle: see [MCP server](#mcp-server).
+Get `DuoPlayer.exe` from the [latest release](https://github.com/WhiteWh/DuoPlayer/releases/latest) and run it. Put `duo.exe` from the same release next to it if you work with AI agents. The zip has both, with this README and the license. For Claude Code and Claude Desktop there is a plugin and an MCP bundle: see [MCP server](#mcp-server). For Blender and ComfyUI there are plug-ins: see [Blender and ComfyUI](#blender-and-comfyui).
 
 DuoPlayer checks for new versions at startup. When there is one, an **Update** button appears in the title bar: it downloads the new version, checks its SHA-256 against the release, and restarts into it. You can turn the check off in Help.
 
@@ -18,6 +18,8 @@ DuoPlayer checks for new versions at startup. When there is one, an **Update** b
 - **Overlay modes**: B over A with adjustable opacity, a **wipe** (A left of a line you drag, B right of it), or the **difference** of the two (black where they match, with adjustable gain), to find what changed between two renders.
 - **Onion skin**: when paused, the frames before and after show faintly around the current one (red before, blue after), only where they differ.
 - **Versions**: each clip keeps every render of it. A new render arrives as B next to the version before it as A; any two versions can be compared, and each comment stays on the version it was made on. See [Versions and comment status](#versions-and-comment-status).
+- **Image sequences**: a numbered sequence of PNG, JPG, TIFF, BMP, WebP or EXR frames (multilayer EXR from Blender too) plays like a video. Drop any frame of it or its folder. The frame rate of sequences is set in Settings.
+- **Sound**: the sound of one of the two videos plays in step with the picture, at any speed. The speaker on a video's card picks which one you hear; M mutes, the wheel over the speaker button sets the volume.
 - **Per-video trim and speed**: set a start and end for each video and a speed from 0.05× to 8×. The videos share one timeline, with optional looping.
 - **Frame-accurate**: step frame by frame. Scrubbing is instant in both directions because recently decoded frames are kept in memory.
 - **Overlay layers**: draw on a video with a pen, line, arrow, rectangle, ellipse or eraser, or add text comments, from a floating tool palette you can drag anywhere over the videos. Drawing supports undo and redo.
@@ -61,6 +63,7 @@ DuoPlayer checks for new versions at startup. When there is one, an **Update** b
 | Z or 0 | fit the picture again |
 | H | mirror the picture left to right |
 | G | shades of grey |
+| M | sound on / off |
 | [ / ] | previous / next pair of versions |
 | S | swap A and B |
 | L | loop |
@@ -76,7 +79,7 @@ DuoPlayer checks for new versions at startup. When there is one, an **Update** b
 | Ctrl + E | export video |
 
 Opening files:
-- Drop video files into the window: one file goes to a free slot, two files fill A and B. When both slots are taken, a dropped video can replace A or B or come in **as a new version**.
+- Drop video files into the window (a frame of an image sequence counts as its video): one file goes to a free slot, two files fill A and B. When both slots are taken, a dropped video can replace A or B or come in **as a new version**.
 - Drop a `.duo` file to open a project, or a folder to review its clips.
 - You can also pass videos, a project or a folder on the command line.
 
@@ -178,9 +181,18 @@ curl -H "Authorization: Bearer <token>" http://127.0.0.1:47651/v1/comments
 
 `GET /v1` lists the endpoints. Besides reading, it can add and delete comments, set a comment's status or reply (`POST /v1/comments/ID {"status": "fixed", "note": "..."}`), add a version (`POST /v1/versions {"video": "..."}`) and show two versions (`POST /v1/versions/show {"a": "v1", "b": "v3"}`). The API only answers on this computer and refuses requests coming from web pages. You can turn it off in Help (**Let AI agents connect**).
 
+## Blender and ComfyUI
+
+Two plug-ins bring renders and generations into DuoPlayer as versions, with the comments going back the other way. Both are in every [release](https://github.com/WhiteWh/DuoPlayer/releases/latest) and find DuoPlayer by themselves once it has been started.
+
+- **Blender** (`DuoPlayer-Blender.zip`, an extension for Blender 4.2 and later): a finished animation render opens in DuoPlayer, or comes in as the next version of the shot on screen. **Render Next Version** raises the version in the output path and renders. **Import Comments** puts the comments on the timeline as markers. See [integrations/blender](integrations/blender).
+- **ComfyUI** (`DuoPlayer-ComfyUI.zip`, for `custom_nodes`): **Send to DuoPlayer** saves the frames, with sound if there is any, as `NAME_v1.mp4`, `NAME_v2.mp4`... and shows each next to the one before. **DuoPlayer Comments** gives the comments back as text, with the commented frame and its drawing as an image. See [integrations/comfyui](integrations/comfyui).
+
 ## Formats
 
-Anything Windows Media Foundation can decode: MP4, MOV, MKV, AVI, WMV, WebM and others, with H.264, MPEG-4 and similar codecs out of the box. HEVC, AV1 and VP9 need the free video extensions from the Microsoft Store.
+- Video: anything Windows Media Foundation can decode: MP4, MOV, MKV, AVI, WMV, WebM and others, with H.264, MPEG-4 and similar codecs out of the box. HEVC, AV1 and VP9 need the free video extensions from the Microsoft Store.
+- Image sequences: PNG, JPG, TIFF, BMP, WebP (with the Microsoft Store extension) and OpenEXR, numbered like `walk_0001.png` or `walk.0001.exr`, or numbered frames alone in a folder. EXR is shown in sRGB.
+- Sound: whatever the video carries that Media Foundation decodes (AAC, MP3, PCM and others). Exports are silent.
 
 ## Building
 
@@ -192,7 +204,7 @@ cargo build --release
 
 The results are `target\release\duoplayer.exe` and `target\release\duo.exe` (the command line tool). They are statically linked against the C runtime and have the icon and version information embedded.
 
-`scripts\package.ps1` builds both and puts a release in `dist\`: `DuoPlayer.exe`, `duo.exe`, a zip with both and the docs, and `SHA256SUMS.txt`. Releases must carry `DuoPlayer.exe` and `duo.exe` under these names for updates to find them.
+`scripts\package.ps1` builds both and puts a release in `dist\`: `DuoPlayer.exe`, `duo.exe`, a zip with both and the docs, the MCP bundle, the Blender and ComfyUI plug-ins, and `SHA256SUMS.txt`. Releases must carry `DuoPlayer.exe` and `duo.exe` under these names for updates to find them.
 
 ### Tests
 
@@ -208,6 +220,7 @@ Tests that need video files run when these environment variables are set:
 | `DUO_TEST_SCRUB_FILE` | decoder: backward scrubbing |
 | `DUO_TEST_OFFSET_FILE` | decoder: clips whose first frame starts after 0 |
 | `DUO_TEST_EXPORT_A`, `DUO_TEST_EXPORT_B` | export |
+| `DUO_TEST_AUDIO_FILE` | sound: keeping in step with the picture (a video with sound) |
 
 Debug builds have a few switches for trying things by hand:
 

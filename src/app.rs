@@ -370,6 +370,7 @@ impl App {
         if !app.settings.api_off {
             app.agent.api = crate::api::Api::start(&cc.egui_ctx);
         }
+        crate::api::write_location();
         if !app.settings.no_update_check && (!scripted || std::env::var_os("DUO_FAKE_VERSION").is_some()) {
             app.updater.check(&cc.egui_ctx, true);
         }

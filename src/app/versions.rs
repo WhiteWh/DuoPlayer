@@ -42,6 +42,11 @@ impl App {
     /// its label.
     pub(super) fn add_version(&mut self, source: MediaSource, author: &str, slot: Option<usize>, ctx: &egui::Context) -> String {
         self.ensure_versions();
+        // The same file again (a review folder picks up a render that an agent or Blender then
+        // adds too): it is that version.
+        if let Some(label) = self.version_of_source(&source) {
+            return label;
+        }
         let id = self.versions.iter().map(|v| v.id).max().unwrap_or(0) + 1;
         let name = source.name();
         let taken: Vec<&str> = self.versions.iter().map(|v| v.label.as_str()).collect();
@@ -64,6 +69,25 @@ impl App {
         }
         dlog!("version {label} added, showing {:?}", self.shown);
         label
+    }
+
+    /// The label of the version whose video is `source` (a frame of the same sequence too).
+    fn version_of_source(&self, source: &MediaSource) -> Option<String> {
+        let key = |s: &MediaSource| match s {
+            MediaSource::File(p) => {
+                let p = std::path::absolute(p).unwrap_or_else(|_| p.clone());
+                crate::sequence::group_key(&p).unwrap_or_else(|| p.display().to_string()).to_lowercase()
+            }
+            other => format!("{other:?}"),
+        };
+        let want = key(source);
+        self.versions.iter().enumerate().find_map(|(k, v)| {
+            let src = match self.shown.iter().position(|s| *s == Some(v.id)) {
+                Some(i) => self.slots[i].source.clone(),
+                None => self.pool.get(k).cloned().flatten(),
+            };
+            src.is_some_and(|s| key(&s) == want).then(|| v.label.clone())
+        })
     }
 
     /// Puts the version on screen in `slot` back among the versions, with its comments.

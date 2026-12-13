@@ -257,10 +257,7 @@ impl ProjectData {
 /// Which version to compare a new one with: the newest of the same shot ("walk_v2" for
 /// "walk_v3"), else the one shown as B, else A.
 pub fn previous_version(versions: &[(u64, String)], new_name: &str, shown: [Option<u64>; 2]) -> Option<u64> {
-    let shot = |n: &str| match version_of(Path::new(n)) {
-        Some((base, k)) => (base.to_lowercase(), k),
-        None => (crate::sequence::stem(Path::new(n)).unwrap_or_default().to_lowercase(), 0),
-    };
+    let shot = |n: &str| (shot_name(Path::new(n)).to_lowercase(), version_of(Path::new(n)).map_or(0, |(_, k)| k));
     let (base, _) = shot(new_name);
     let same = versions.iter().filter(|(_, n)| shot(n).0 == base).max_by_key(|(id, n)| (shot(n).1, *id)).map(|(id, _)| *id);
     same.or(shown[1]).or(shown[0])
@@ -271,6 +268,7 @@ pub fn previous_version(versions: &[(u64, String)], new_name: &str, shown: [Opti
 pub fn version_of(path: &Path) -> Option<(String, u32)> {
     // Of an image sequence, the name without the frame number: "walk_v2" of walk_v2_0001.png.
     let stem = crate::sequence::stem(path)?;
+    let stem = without_frame_range(&stem);
     let digits = stem.len() - stem.trim_end_matches(|c: char| c.is_ascii_digit()).len();
     if digits == 0 || digits > 6 {
         return None;
@@ -282,6 +280,23 @@ pub fn version_of(path: &Path) -> Option<(String, u32)> {
         return None;
     }
     Some((base.to_owned(), stem[stem.len() - digits..].parse().ok()?))
+}
+
+/// The shot a video is of, by its name: "walk" of walk_v3.mp4, walk_0001-0048.mp4 (Blender's
+/// frame range), walk_v2_0001.png (a sequence) and walk.mp4.
+pub fn shot_name(path: &Path) -> String {
+    version_of(path).map(|(b, _)| b).or_else(|| crate::sequence::stem(path).map(|s| without_frame_range(&s).to_owned())).unwrap_or_default()
+}
+
+/// A video's name without the frame range Blender adds to it: "walk_v2" of "walk_v2_0001-0048"
+/// and of "walk_v20001-0048" (frames padded to four digits or more, both alike).
+fn without_frame_range(stem: &str) -> &str {
+    let Some((head, end)) = stem.rsplit_once('-') else { return stem };
+    let digits = |s: &str| s.len() - s.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+    if end.len() < 4 || digits(end) != end.len() || digits(head) < end.len() {
+        return stem;
+    }
+    head[..head.len() - end.len()].trim_end_matches(['_', '-', '.', ' '])
 }
 
 /// The label of a new version: "v3" for a file named NAME_v3 when no version has it yet, else
@@ -770,6 +785,13 @@ mod tests {
     #[test]
     fn version_names() {
         assert_eq!(version_of(Path::new("walk_v3.mp4")), Some(("walk".into(), 3)));
+        assert_eq!(version_of(Path::new("walk_v3_0001-0048.mp4")), Some(("walk".into(), 3)));
+        assert_eq!(version_of(Path::new("walk_v30001-0048.mp4")), Some(("walk".into(), 3)));
+        assert_eq!(version_of(Path::new("walk_v3_10001-10250.mp4")), Some(("walk".into(), 3)));
+        assert_eq!(version_of(Path::new("walk-v2.mp4")), Some(("walk".into(), 2)));
+        assert_eq!(version_of(Path::new("0001-0048.mp4")), None);
+        assert_eq!(shot_name(Path::new("walk_0001-0048.mp4")), "walk");
+        assert_eq!(shot_name(Path::new("walk_v2_0001.png")), "walk");
         assert_eq!(version_of(Path::new("C:\\x\\Run Cycle V012.mov")), Some(("Run Cycle".into(), 12)));
         assert_eq!(version_of(Path::new("shot-v2.mp4")), Some(("shot".into(), 2)));
         assert_eq!(version_of(Path::new("shot_010.mp4")), None);
