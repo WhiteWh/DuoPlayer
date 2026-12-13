@@ -196,13 +196,13 @@ impl App {
     }
 
     /// Paints the ghosts of video `idx` over it, farthest first.
-    pub(super) fn paint_ghosts(&self, ui: &egui::Ui, rect: egui::Rect, idx: usize) {
+    pub(super) fn paint_ghosts(&self, ui: &egui::Ui, rect: egui::Rect, idx: usize, clip: egui::Rect) {
         let n = self.onion;
         let slot = &self.slots[idx];
         if n == 0 || self.playing || slot.ghosts.len() < 2 * n || !slot.has_picture() {
             return;
         }
-        let p = ui.painter_at(rect);
+        let p = ui.painter_at(rect.intersect(clip));
         for d in (0..n).rev() {
             let alpha = 0.34 * (1.0 - d as f32 / (n as f32 + 0.5));
             for side in 0..2 {
@@ -211,7 +211,7 @@ impl App {
                     continue;
                 }
                 let mode = crate::render::PairMode::Ghost { tint: GHOST_TINTS[side], alpha };
-                p.add(crate::render::paint_pair(rect, [slot.surface.clone(), g.surface.clone()], [rect, rect], self.gpu.clone(), mode));
+                p.add(crate::render::paint_pair(rect.intersect(clip), [slot.surface.clone(), g.surface.clone()], [rect, rect], self.gpu.clone(), mode, self.view.look));
             }
         }
     }

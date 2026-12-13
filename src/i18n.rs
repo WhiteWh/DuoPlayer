@@ -339,6 +339,13 @@ strings! {
     mark_fixed: "Mark as fixed", "Отметить исправленным";
     replies: "Replies", "Ответы";
     you: "you", "вы";
+
+    // How the picture is looked at
+    flip_tip: "Mirror the picture left to right: poses and silhouettes look fresh (H)", "Отразить картинку по горизонтали: позы и силуэты видны свежим глазом (H)";
+    gray_tip: "Shades of grey: light and shadow without colour (G)", "Оттенки серого: свет и тень без цвета (G)";
+    view_mirrored: "Mirrored", "Отражено";
+    view_gray: "Grey", "Ч/б";
+    view_reset_tip: "Wheel: zoom; middle button (or left, zoomed in): move. Click: back to the plain picture (Z: fit)", "Колесо — масштаб, средняя кнопка (или левая при увеличении) — сдвиг. Нажмите, чтобы вернуть обычный вид (Z — вписать)";
 }
 
 #[cfg(test)]

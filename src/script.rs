@@ -2,7 +2,8 @@
 //! `App::raw_input_hook`. Set `DUO_SCRIPT`, e.g.
 //! `wait 1500; click 1000 640; drag 40 760 200 760; key Space; key ArrowRight shift; drop a.mp4|b.mp4`.
 //! `path x1 y1 x2 y2 ...` drags through several points (a pen stroke); `glide x y` moves the
-//! pointer there in small steps. Coordinates are egui
+//! pointer there in small steps; `wheel x y lines` turns the wheel there (up: positive);
+//! `mdrag x0 y0 x1 y1` drags with the middle button. Coordinates are egui
 //! points inside the window's client area. With `DUO_CURSOR` set, a mouse cursor is painted
 //! where the script points, for screen recordings.
 
@@ -68,6 +69,31 @@ impl Script {
                         push(&mut t, moved(at.lerp(to, k * k * (3.0 - 2.0 * k))));
                     }
                     at = to;
+                }
+                Some("wheel") => {
+                    at = pos2(num(1), num(2));
+                    push(&mut t, moved(at));
+                    push(
+                        &mut t,
+                        Step::Event(Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Line,
+                            delta: egui::vec2(0.0, num(3)),
+                            phase: egui::TouchPhase::Move,
+                            source: egui::MouseWheelSource::Wheel,
+                            modifiers: Modifiers::NONE,
+                        }),
+                    );
+                }
+                Some("mdrag") => {
+                    let (a, b) = (pos2(num(1), num(2)), pos2(num(3), num(4)));
+                    let mid = |pos: Pos2, pressed: bool| Step::Event(Event::PointerButton { pos, button: PointerButton::Middle, pressed, modifiers: Modifiers::NONE });
+                    push(&mut t, moved(a));
+                    push(&mut t, mid(a, true));
+                    for i in 1..=8 {
+                        push(&mut t, moved(a.lerp(b, i as f32 / 8.0)));
+                    }
+                    push(&mut t, mid(b, false));
+                    at = b;
                 }
                 Some("click") => {
                     let p = pos2(num(1), num(2));

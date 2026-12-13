@@ -59,8 +59,10 @@ pub struct LayersState {
     edit: Option<RangeEdit>,
     /// Scroll the list to this layer (just created).
     scroll_to: Option<u64>,
-    /// Where the videos are on screen (this frame).
+    /// Where the videos are on screen (this frame), and the part of the screen each one shows
+    /// in (smaller than its rect when zoomed in).
     pub video_rects: [Option<Rect>; 2],
+    pub video_clips: [Option<Rect>; 2],
     /// A text comment being typed.
     text_edit: Option<TextEditing>,
     /// A text comment being moved: its layer and index, and where it was grabbed.
@@ -129,6 +131,7 @@ impl Default for LayersState {
             edit: None,
             scroll_to: None,
             video_rects: [None, None],
+            video_clips: [None, None],
             text_edit: None,
             text_drag: None,
             text_sel: None,
@@ -208,9 +211,21 @@ fn text_box(p: &Painter, rect: Rect, mark: &Mark) -> (Rect, std::sync::Arc<egui:
     (Rect::from_min_size(min, g.size() + 2.0 * pad), g)
 }
 
-fn paint_text(p: &Painter, rect: Rect, mark: &Mark, selected: bool) {
+/// `p` mirrored left to right inside `rect`: from the screen of a mirrored view to the frame,
+/// and back.
+pub(super) fn mirror(rect: Rect, p: Pos2) -> Pos2 {
+    pos2(rect.left() + rect.right() - p.x, p.y)
+}
+
+fn mirror_box(rect: Rect, b: Rect) -> Rect {
+    Rect::from_min_max(pos2(rect.left() + rect.right() - b.right(), b.top()), pos2(rect.left() + rect.right() - b.left(), b.bottom()))
+}
+
+/// A text comment stays readable in a mirrored view: its box moves, the letters do not turn.
+fn paint_text(p: &Painter, rect: Rect, mark: &Mark, selected: bool, flip: bool) {
     let font = mark.font_px(rect.height());
     let (r, g) = text_box(p, rect, mark);
+    let r = if flip { mirror_box(rect, r) } else { r };
     p.rect_filled(r, font * TEXT_RADIUS, Color32::from_black_alpha(TEXT_BG_ALPHA));
     p.galley(r.min + vec2(font * TEXT_PAD[0], font * TEXT_PAD[1]), g, color32(mark.color));
     if selected {
@@ -218,11 +233,12 @@ fn paint_text(p: &Painter, rect: Rect, mark: &Mark, selected: bool) {
     }
 }
 
-fn paint_mark(p: &Painter, rect: Rect, mark: &Mark) {
+fn paint_mark(p: &Painter, rect: Rect, mark: &Mark, flip: bool) {
     let color = color32(mark.color);
     let w = mark.width_px(rect.height());
     for path in mark.paths([rect.width(), rect.height()]) {
-        let pts: Vec<Pos2> = path.points.iter().map(|q| rect.min + vec2(q[0], q[1])).collect();
+        let x = |q: f32| if flip { rect.right() - q } else { rect.left() + q };
+        let pts: Vec<Pos2> = path.points.iter().map(|q| pos2(x(q[0]), rect.top() + q[1])).collect();
         match pts.len() {
             0 => {}
             1 => {
@@ -263,31 +279,34 @@ impl App {
         }
     }
 
-    /// Paints the layers of video `idx` shown on its current frame, and a mark being drawn.
-    pub(super) fn paint_layers(&self, ui: &Ui, rect: Rect, idx: usize) {
+    /// Paints the layers of video `idx` shown on its current frame, and a mark being drawn;
+    /// only inside `clip`.
+    pub(super) fn paint_layers(&self, ui: &Ui, rect: Rect, idx: usize, clip: Rect) {
         let Some(frame) = self.slots[idx].frame_no() else { return };
-        let p = ui.painter_at(rect);
+        let p = ui.painter_at(rect.intersect(clip));
+        let flip = self.view.look.flip;
         let editing = self.layers.text_edit.as_ref().and_then(|e| e.existing);
         let selected = self.layers.text_sel.filter(|_| self.layers.open && self.layers.tool == Tool::Text);
         for layer in self.layers.list.iter().filter(|l| l.slot == idx && l.shown_at(frame)) {
             // Lines first, the layer's text on top (as exported).
             for mark in layer.marks.iter().filter(|m| m.tool != Tool::Text) {
-                paint_mark(&p, rect, mark);
+                paint_mark(&p, rect, mark, flip);
             }
             for (i, mark) in layer.marks.iter().enumerate().filter(|(_, m)| m.tool == Tool::Text) {
                 if editing != Some((layer.id, i)) {
-                    paint_text(&p, rect, mark, selected == Some((layer.id, i)));
+                    paint_text(&p, rect, mark, selected == Some((layer.id, i)), flip);
                 }
             }
         }
         if let Some(s) = self.layers.stroke.as_ref().filter(|s| s.slot == idx) {
-            paint_mark(&p, rect, &s.mark);
+            paint_mark(&p, rect, &s.mark, flip);
         }
     }
 
-    /// The video drawn on at `p`.
+    /// The video drawn on at `p` (a point on screen).
     fn slot_at(&self, p: Pos2, rects: [Option<Rect>; 2]) -> Option<usize> {
-        let inside = |i: usize| rects[i].is_some_and(|r| r.contains(p)) && self.slots[i].ready();
+        let clips = self.layers.video_clips;
+        let inside = |i: usize| rects[i].is_some_and(|r| r.contains(p)) && clips[i].is_none_or(|c| c.contains(p)) && self.slots[i].ready();
         if self.mode == ViewMode::Overlay {
             // The selected layer's video first, then the one on top.
             if let Some(slot) = self.layers.active.and_then(|id| self.layers.get(id)).map(|l| l.slot) {
@@ -314,11 +333,23 @@ impl App {
         Target::New { from: frame, to: (frame + len - 1).min(info.last_frame()).max(frame) }
     }
 
+    /// A point on screen as a point of video `slot`'s picture, when the view is mirrored.
+    fn unflip(&self, rects: [Option<Rect>; 2], slot: usize, p: Pos2) -> Pos2 {
+        match rects[slot] {
+            Some(r) if self.view.look.flip => mirror(r, p),
+            _ => p,
+        }
+    }
+
     /// Pointer input on the videos while the layers panel is open.
     pub(super) fn draw_input(&mut self, ui: &mut Ui, area: Rect, rects: [Option<Rect>; 2]) {
         let Some(canvas) = rects.iter().flatten().copied().reduce(|a, b| a.union(b)) else { return };
         let canvas = canvas.intersect(area);
         let resp = ui.interact(canvas, Id::unique("draw-canvas"), Sense::click_and_drag());
+        // The middle button moves the picture.
+        if self.view.panning {
+            return;
+        }
         let tool = self.layers.tool;
         if tool == Tool::Text {
             self.text_input(ui, &resp, rects);
@@ -335,6 +366,7 @@ impl App {
             let origin = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos());
             if let Some((o, slot)) = origin.and_then(|o| Some((o, self.slot_at(o, rects)?))) {
                 self.playing = false;
+                let o = self.unflip(rects, slot, o);
                 let frame = self.slots[slot].frame_no().unwrap_or(0);
                 let r = rects[slot].unwrap();
                 if tool == Tool::Eraser {
@@ -353,9 +385,12 @@ impl App {
                 if tool == Tool::Eraser {
                     if let Some(slot) = self.slot_at(p, rects) {
                         let frame = self.slots[slot].frame_no().unwrap_or(0);
+                        let p = self.unflip(rects, slot, p);
                         self.erase_at(ui.painter(), slot, frame, rects[slot].unwrap(), p);
                     }
-                } else if let Some(s) = &mut self.layers.stroke {
+                } else if let Some(slot) = self.layers.stroke.as_ref().map(|s| s.slot) {
+                    let p = self.unflip(rects, slot, p);
+                    let Some(s) = &mut self.layers.stroke else { return };
                     let r = rects[s.slot].unwrap_or(canvas);
                     let q = norm(r, p);
                     if tool == Tool::Pen {
@@ -432,6 +467,7 @@ impl App {
         let painter = ui.painter().clone();
         let hover = resp.hover_pos().and_then(|h| Some((h, self.slot_at(h, rects)?)));
         if let Some((h, slot)) = hover {
+            let h = self.unflip(rects, slot, h);
             let on_text = self.text_at(&painter, slot, h, rects[slot].unwrap()).is_some();
             ui.ctx().set_cursor_icon(if self.layers.text_drag.is_some() {
                 CursorIcon::Grabbing
@@ -445,6 +481,7 @@ impl App {
             let origin = ui.input(|i| i.pointer.press_origin());
             if let Some((o, slot)) = origin.and_then(|o| Some((o, self.slot_at(o, rects)?))) {
                 let r = rects[slot].unwrap();
+                let o = self.unflip(rects, slot, o);
                 if let Some(key) = self.text_at(&painter, slot, o, r) {
                     self.commit_text();
                     self.layers.checkpoint();
@@ -459,7 +496,8 @@ impl App {
         }
         if let (Some((id, i, grab)), Some(p)) = (self.layers.text_drag, resp.interact_pointer_pos()) {
             let slot = self.layers.get(id).map(|l| l.slot);
-            if let Some(r) = slot.and_then(|s| rects[s]) {
+            if let Some((slot, r)) = slot.and_then(|s| Some((s, rects[s]?))) {
+                let p = self.unflip(rects, slot, p);
                 let at = [((p.x - r.left()) / r.width() - grab[0]).clamp(0.0, 0.98), ((p.y - r.top()) / r.height() - grab[1]).clamp(0.0, 0.98)];
                 if let Some(m) = self.text_mark_mut((id, i)) {
                     m.points[0] = at;
@@ -480,6 +518,7 @@ impl App {
         let Some(p) = resp.interact_pointer_pos() else { return };
         let Some(slot) = self.slot_at(p, rects) else { return };
         let r = rects[slot].unwrap();
+        let p = self.unflip(rects, slot, p);
         self.playing = false;
         if let Some(key) = self.text_at(&painter, slot, p, r) {
             let Some(m) = self.text_mark_mut(key) else { return };
@@ -552,7 +591,9 @@ impl App {
         let font = e.width * rect.height();
         let pad = vec2(font * TEXT_PAD[0], font * TEXT_PAD[1]);
         let pos = rect.min + vec2(e.pos[0] * rect.width(), e.pos[1] * rect.height());
-        egui::Area::new(Id::unique("text-comment-edit")).fixed_pos(pos).order(egui::Order::Foreground).show(ctx, |ui| {
+        // Mirrored view: the box grows to the left from the mirrored corner, as it is drawn.
+        let (pos, pivot) = if self.view.look.flip { (mirror(rect, pos), egui::Align2::RIGHT_TOP) } else { (pos, egui::Align2::LEFT_TOP) };
+        egui::Area::new(Id::unique("text-comment-edit")).fixed_pos(pos).pivot(pivot).order(egui::Order::Foreground).show(ctx, |ui| {
             // Enter finishes, Shift+Enter starts a new line.
             if ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift) {
                 ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));

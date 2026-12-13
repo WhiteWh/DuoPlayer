@@ -192,6 +192,8 @@ pub struct App {
     diff_gain: f32,
     /// Onion skin: ghosts of this many frames on each side of the one on screen (0: off).
     onion: usize,
+    /// Zoom, pan, mirror and grey: how the pictures are looked at, the same for both videos.
+    view: View,
     /// The versions of the video, when there are several (see `ProjectData::versions`). The
     /// ones not on screen keep their video and comments in here; `pool` says where each one's
     /// video is.
@@ -233,6 +235,64 @@ pub struct App {
     script: Option<crate::script::Script>,
 }
 
+/// How the pictures are looked at. Only on screen: exports, shots and the API see the frames
+/// as they are.
+#[derive(Clone, Copy)]
+pub(crate) struct View {
+    /// 1: the picture fits its area.
+    zoom: f32,
+    /// Where the picture's centre is moved from the area's centre, in fractions of the area.
+    pan: egui::Vec2,
+    pub(crate) look: render::Look,
+    /// The middle button (or the left one, zoomed in) is dragging the picture.
+    panning: bool,
+}
+
+impl Default for View {
+    fn default() -> Self {
+        Self { zoom: 1.0, pan: egui::Vec2::ZERO, look: render::Look::default(), panning: false }
+    }
+}
+
+const MAX_ZOOM: f32 = 32.0;
+
+impl View {
+    /// Zooms by `k` keeping the point `at` of `cell` (the area a video is fitted in) in place.
+    fn zoom_at(&mut self, k: f32, at: egui::Pos2, cell: Rect) {
+        let zoom = (self.zoom * k).clamp(1.0, MAX_ZOOM);
+        if zoom <= 1.0 {
+            self.fit();
+            return;
+        }
+        let k = zoom / self.zoom;
+        let c = cell.center() + self.pan * cell.size();
+        let c = at - (at - c) * k;
+        self.zoom = zoom;
+        self.pan = (c - cell.center()) / cell.size();
+        self.clamp_pan();
+    }
+
+    fn pan_by(&mut self, d: egui::Vec2, cell: Rect) {
+        self.pan += d / cell.size();
+        self.clamp_pan();
+    }
+
+    /// Keeps at least part of the picture in its area.
+    fn clamp_pan(&mut self) {
+        let m = 0.5 * self.zoom;
+        self.pan = egui::vec2(self.pan.x.clamp(-m, m), self.pan.y.clamp(-m, m));
+    }
+
+    fn fit(&mut self) {
+        self.zoom = 1.0;
+        self.pan = egui::Vec2::ZERO;
+    }
+
+    fn zoomed(&self) -> bool {
+        self.zoom > 1.0 || self.pan != egui::Vec2::ZERO
+    }
+}
+
 enum Action {
     TogglePlay,
     Step(f64),
@@ -248,6 +308,11 @@ enum Action {
     Onion,
     /// The overlay with this blend (again: back to see-through).
     Blend(Blend),
+    /// Zoom in (> 1) or out around the middle of the view.
+    Zoom(f32),
+    Fit,
+    Flip,
+    Gray,
 }
 
 impl App {
@@ -263,6 +328,7 @@ impl App {
             wipe: 0.5,
             diff_gain: 2.0,
             onion: 0,
+            view: View::default(),
             versions: Vec::new(),
             pool: Vec::new(),
             shown: [None, None],
@@ -506,6 +572,14 @@ impl App {
                 self.mode = ViewMode::Overlay;
                 self.blend = if again { Blend::Opacity } else { b };
             }
+            Action::Zoom(k) => {
+                let cell = self.layers.video_clips.iter().flatten().next().copied().unwrap_or(self.layers.viewport);
+                let at = cell.center() + self.view.pan * cell.size();
+                self.view.zoom_at(k, at, cell);
+            }
+            Action::Fit => self.view.fit(),
+            Action::Flip => self.view.look.flip = !self.view.look.flip,
+            Action::Gray => self.view.look.gray = !self.view.look.gray,
         }
     }
 
@@ -618,6 +692,21 @@ impl App {
             }
             if i.consume_key(none, Key::O) {
                 actions.push(Action::Onion);
+            }
+            if i.consume_key(none, Key::H) {
+                actions.push(Action::Flip);
+            }
+            if i.consume_key(none, Key::G) {
+                actions.push(Action::Gray);
+            }
+            if i.consume_key(none, Key::Z) || i.consume_key(none, Key::Num0) {
+                actions.push(Action::Fit);
+            }
+            if i.consume_key(none, Key::Plus) || i.consume_key(none, Key::Equals) || i.consume_key(shift, Key::Equals) {
+                actions.push(Action::Zoom(1.25));
+            }
+            if i.consume_key(none, Key::Minus) {
+                actions.push(Action::Zoom(0.8));
             }
             if folder && i.consume_key(none, Key::PageUp) {
                 step_item = -1;
@@ -1177,7 +1266,7 @@ impl App {
             p.galley(pos2(r.left(), y - cur.size().y / 2.0), cur, TEXT);
             p.galley(pos2(r.left() + cur_w, y - tot.size().y / 2.0 + 1.0), tot, TEXT_DIM);
 
-            let width = (ui.available_width() - 48.0).max(60.0);
+            let width = (ui.available_width() - 48.0 - 2.0 * 38.0).max(60.0);
             let spans: Vec<(f64, Color32)> = self
                 .slots
                 .iter()
@@ -1201,6 +1290,12 @@ impl App {
             ui.add_space(6.0);
             if widgets::icon_toggle(ui, Icon::Loop, 34.0, self.looping, if self.looping { tr.loop_on } else { tr.loop_off }).clicked() {
                 self.looping = !self.looping;
+            }
+            if widgets::icon_toggle(ui, Icon::Flip, 34.0, self.view.look.flip, tr.flip_tip).clicked() {
+                self.apply(Action::Flip);
+            }
+            if widgets::icon_toggle(ui, Icon::Gray, 34.0, self.view.look.gray, tr.gray_tip).clicked() {
+                self.apply(Action::Gray);
             }
         });
         track
@@ -1583,8 +1678,10 @@ impl App {
         ui.painter().rect_filled(rect, 0.0, BG);
         let area = rect.shrink2(vec2(14.0, 10.0));
         let both_empty = self.slots.iter().all(|s| s.video.is_none());
-        // Where each video is on screen, for drawing.
+        // Where each video is on screen, for drawing, and the area it is fitted in (it shows
+        // only there, zoomed in).
         let mut rects: [Option<Rect>; 2] = [None, None];
+        let mut clips = [area; 2];
 
         let gpu_failed = self.gpu.lock().unwrap_or_else(|e| e.into_inner()).failed();
         let both = self.slots.iter().all(|s| s.video.is_some());
@@ -1595,7 +1692,7 @@ impl App {
                 self.paint_video(ui, area, i, 1.0, area);
                 rects[i] = self.video_rect(ui, area, i);
                 if let Some(r) = rects[i].filter(|_| !gpu_failed) {
-                    self.paint_ghosts(ui, r, i);
+                    self.paint_ghosts(ui, r, i, area);
                 }
             } else {
                 self.placeholder(ui, area, i);
@@ -1605,11 +1702,12 @@ impl App {
             let w = (area.width() - gap) / 2.0;
             for i in 0..2 {
                 let r = Rect::from_min_size(pos2(area.left() + i as f32 * (w + gap), area.top()), vec2(w, area.height()));
+                clips[i] = r;
                 if self.slots[i].video.is_some() {
                     self.paint_video(ui, r, i, 1.0, r);
                     rects[i] = self.video_rect(ui, r, i);
-                    if let Some(r) = rects[i].filter(|_| !gpu_failed) {
-                        self.paint_ghosts(ui, r, i);
+                    if let Some(v) = rects[i].filter(|_| !gpu_failed) {
+                        self.paint_ghosts(ui, v, i, r);
                     }
                 } else {
                     self.placeholder(ui, r, i);
@@ -1622,11 +1720,12 @@ impl App {
                 (crate::project::Blend::Difference, [Some(ra), Some(rb)]) if both && pictures && !gpu_failed => {
                     let mode = render::PairMode::Difference { gain: self.diff_gain };
                     let surfaces = [self.slots[0].surface.clone(), self.slots[1].surface.clone()];
-                    ui.painter_at(area).add(render::paint_pair(ra.union(rb), surfaces, [ra, rb], self.gpu.clone(), mode));
+                    ui.painter_at(area).add(render::paint_pair(ra.union(rb).intersect(area), surfaces, [ra, rb], self.gpu.clone(), mode, self.view.look));
                     rects = r;
                 }
                 (crate::project::Blend::Wipe, _) if both => {
-                    let u = r.iter().flatten().copied().reduce(|a, b| a.union(b)).unwrap_or(area);
+                    // The part on screen, so that the line stays in view when zoomed in.
+                    let u = r.iter().flatten().copied().reduce(|a, b| a.union(b)).unwrap_or(area).intersect(area);
                     let x = u.left() + u.width() * self.wipe;
                     self.paint_video(ui, area, 0, 1.0, Rect::from_min_max(area.min, pos2(x, area.max.y)));
                     self.paint_video(ui, area, 1, 1.0, Rect::from_min_max(pos2(x, area.min.y), area.max));
@@ -1646,16 +1745,21 @@ impl App {
         }
         for i in 0..2 {
             if let Some(r) = rects[i].filter(|_| self.slots[i].has_picture() || self.slots[i].texture.is_some()) {
-                self.paint_layers(ui, r, i);
+                self.paint_layers(ui, r, i, clips[i]);
             }
         }
         self.layers.video_rects = rects;
+        self.layers.video_clips = [0, 1].map(|i| rects[i].map(|_| clips[i]));
+        self.zoom_pan(ui, area, rects, clips);
         if self.layers.open {
             self.draw_input(ui, area, rects);
         }
         // On top of the drawing input: the wipe line is dragged even while drawing.
         if let Some(u) = wipe_area {
             self.wipe_handle(ui, u);
+        }
+        if !both_empty {
+            self.view_badge(ui, area);
         }
         if self.mode == ViewMode::Single {
             if self.slots[self.single].video.is_some() {
@@ -1693,12 +1797,91 @@ impl App {
         }
     }
 
+    /// The wheel zooms at the pointer (and so does a pinch); the middle button drags the
+    /// picture, and so does the left one when zoomed in and not drawing. `clips`: the area
+    /// each video is fitted in.
+    fn zoom_pan(&mut self, ui: &mut Ui, area: Rect, rects: [Option<Rect>; 2], clips: [Rect; 2]) {
+        if rects.iter().all(Option::is_none) {
+            self.view.panning = false;
+            return;
+        }
+        let ctx = ui.ctx().clone();
+        let layer = ui.layer_id();
+        let ours = |p: egui::Pos2| area.contains(p) && ctx.layer_id_at(p) == Some(layer);
+        let cell_at = |p: egui::Pos2| clips.iter().copied().find(|c| c.contains(p)).unwrap_or(area);
+        let (scroll, pinch, mid_pressed, mid_down, delta, hover) = ui.input(|i| {
+            (
+                i.smooth_scroll_delta.y,
+                i.zoom_delta(),
+                i.pointer.button_pressed(egui::PointerButton::Middle),
+                i.pointer.middle_down(),
+                i.pointer.delta(),
+                i.pointer.hover_pos(),
+            )
+        });
+        if let Some(p) = hover.filter(|&p| ours(p)) {
+            let k = pinch * (scroll * 0.004).exp();
+            if (k - 1.0).abs() > 1e-4 {
+                self.view.zoom_at(k, p, cell_at(p));
+            }
+            if mid_pressed {
+                self.view.panning = true;
+            }
+        }
+        if !mid_down {
+            self.view.panning = false;
+        }
+        let cell = hover.map_or(area, cell_at);
+        if self.view.panning {
+            self.view.pan_by(delta, cell);
+            ctx.set_cursor_icon(CursorIcon::Grabbing);
+        } else if self.view.zoomed() && !self.layers.open {
+            let resp = ui.interact(area, Id::unique("view-pan"), Sense::drag());
+            if resp.dragged_by(egui::PointerButton::Primary) {
+                self.view.pan_by(resp.drag_delta(), cell);
+                ctx.set_cursor_icon(CursorIcon::Grabbing);
+            } else if resp.hovered() {
+                ctx.set_cursor_icon(CursorIcon::Grab);
+            }
+        }
+    }
+
+    /// Zoom, mirror and grey, while they are on, at the bottom left of the view; a click goes
+    /// back to the plain picture.
+    fn view_badge(&mut self, ui: &mut Ui, area: Rect) {
+        let tr = self.tr();
+        let v = self.view;
+        if !v.zoomed() && !v.look.flip && !v.look.gray {
+            return;
+        }
+        let mut parts = Vec::new();
+        if v.zoomed() {
+            parts.push(format!("{:.0}%", v.zoom * 100.0));
+        }
+        if v.look.flip {
+            parts.push(tr.view_mirrored.to_owned());
+        }
+        if v.look.gray {
+            parts.push(tr.view_gray.to_owned());
+        }
+        let text = parts.join("  ·  ");
+        let g = ui.painter().layout_no_wrap(text, semibold(12.5), TEXT);
+        let r = Rect::from_min_size(pos2(area.left() + 10.0, area.bottom() - 36.0), vec2(g.size().x + 24.0, 26.0));
+        let resp = ui.interact(r, Id::unique("view-badge"), Sense::click());
+        let p = ui.painter();
+        p.rect(r, 13.0, Color32::from_black_alpha(if resp.hovered() { 210 } else { 165 }), Stroke::new(1.0, if resp.hovered() { TEXT_DIM } else { Color32::TRANSPARENT }), StrokeKind::Inside);
+        p.galley(pos2(r.left() + 12.0, r.center().y - g.size().y / 2.0), g, TEXT);
+        if resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(tr.view_reset_tip).clicked() {
+            self.view = View::default();
+        }
+    }
+
     /// The rect the video of `idx` occupies inside `area`.
     fn video_rect(&self, ui: &Ui, area: Rect, idx: usize) -> Option<Rect> {
         let aspect = self.slots[idx].info()?.aspect.max(0.01);
         let (aw, ah) = (area.width(), area.height());
         let (w, h) = if aw / ah > aspect { (ah * aspect, ah) } else { (aw, aw / aspect) };
-        let r = Rect::from_center_size(area.center(), vec2(w, h));
+        let r = Rect::from_center_size(area.center() + self.view.pan * area.size(), vec2(w, h) * self.view.zoom);
         let ppp = ui.ctx().pixels_per_point();
         let snap = |v: f32| (v * ppp).round() / ppp;
         Some(Rect::from_min_max(pos2(snap(r.min.x), snap(r.min.y)), pos2(snap(r.max.x), snap(r.max.y))))
@@ -1742,10 +1925,10 @@ impl App {
         let gpu_failed = self.gpu.lock().unwrap_or_else(|e| e.into_inner()).failed();
         match (self.video_rect(ui, area, idx), &slot.texture) {
             (Some(r), _) if !gpu_failed && slot.has_picture() => {
-                p.add(render::paint(r, slot.surface.clone(), self.gpu.clone(), alpha));
+                p.add(render::paint(r, area.intersect(clip), slot.surface.clone(), self.gpu.clone(), alpha, self.view.look));
             }
             (Some(r), Some(tex)) if gpu_failed => {
-                let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                let uv = if self.view.look.flip { Rect::from_min_max(pos2(1.0, 0.0), pos2(0.0, 1.0)) } else { Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)) };
                 p.image(tex.id(), r, uv, Color32::WHITE.gamma_multiply(alpha));
             }
             (r, _) => {
@@ -1769,6 +1952,8 @@ impl App {
         } else {
             self.video_rect(ui, area, idx).unwrap_or(area)
         };
+        // Zoomed in: on the part shown.
+        let r = r.intersect(area);
         let p = ui.painter_at(area);
         let speed = ((slot.speed - 1.0).abs() > 1e-9)
             .then(|| p.layout_no_wrap(fmt_speed(slot.speed), semibold(12.5), SLOT_COLORS[idx]));

@@ -52,12 +52,24 @@ pub fn to_color_image(p: &Picture) -> ColorImage {
     ColorImage::new([p.width, p.height], px)
 }
 
-/// The fragment shader of one picture: NV12 to RGB, faded by `u_alpha` (premultiplied).
+/// How pictures are shown: mirrored left to right, in shades of grey. Only on screen.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub struct Look {
+    pub flip: bool,
+    pub gray: bool,
+}
+
+/// The fragment shader of one picture: NV12 to RGB, faded by `u_alpha` (premultiplied),
+/// mirrored by `u_flip` and turned grey by `u_gray` (0 or 1). The drawn rect is the part of the
+/// picture on screen: `u_map` places it in the picture, tc = v_tc * map.xy + map.zw.
 const SINGLE_FS: &str = "uniform sampler2D u_y;\nuniform sampler2D u_uv;\nuniform mat3 u_mat;\n\
-uniform vec3 u_off;\nuniform float u_alpha;\nin vec2 v_tc;\nout vec4 f_color;\n\
+uniform vec3 u_off;\nuniform float u_alpha;\nuniform float u_flip;\nuniform float u_gray;\nuniform vec4 u_map;\nin vec2 v_tc;\nout vec4 f_color;\n\
 void main() {\n\
-  vec3 yuv = vec3(texture(u_y, v_tc).r, texture(u_uv, v_tc).rg) - u_off;\n\
+  vec2 tc = v_tc * u_map.xy + u_map.zw;\n\
+  tc.x = mix(tc.x, 1.0 - tc.x, u_flip);\n\
+  vec3 yuv = vec3(texture(u_y, tc).r, texture(u_uv, tc).rg) - u_off;\n\
   vec3 rgb = clamp(u_mat * yuv, 0.0, 1.0);\n\
+  rgb = mix(rgb, vec3(dot(rgb, vec3(0.2126, 0.7152, 0.0722))), u_gray);\n\
   f_color = vec4(rgb * u_alpha, u_alpha);\n\
 }\n";
 
@@ -67,13 +79,16 @@ void main() {\n\
 const PAIR_FS: &str = "uniform sampler2D u_y0;\nuniform sampler2D u_uv0;\nuniform sampler2D u_y1;\nuniform sampler2D u_uv1;\n\
 uniform mat3 u_mat0;\nuniform mat3 u_mat1;\nuniform vec3 u_off0;\nuniform vec3 u_off1;\n\
 uniform vec4 u_map0;\nuniform vec4 u_map1;\nuniform int u_mode;\nuniform float u_gain;\n\
-uniform vec3 u_tint;\nuniform float u_alpha;\nin vec2 v_tc;\nout vec4 f_color;\n\
+uniform vec3 u_tint;\nuniform float u_alpha;\nuniform float u_flip;\nuniform float u_gray;\nin vec2 v_tc;\nout vec4 f_color;\n\
 float inside(vec2 t) { return step(0.0, t.x) * step(t.x, 1.0) * step(0.0, t.y) * step(t.y, 1.0); }\n\
+vec3 grey(vec3 c) { return mix(c, vec3(dot(c, vec3(0.2126, 0.7152, 0.0722))), u_gray); }\n\
 void main() {\n\
   vec2 t0 = v_tc * u_map0.xy + u_map0.zw;\n\
   vec2 t1 = v_tc * u_map1.xy + u_map1.zw;\n\
-  vec3 a = clamp(u_mat0 * (vec3(texture(u_y0, t0).r, texture(u_uv0, t0).rg) - u_off0), 0.0, 1.0) * inside(t0);\n\
-  vec3 b = clamp(u_mat1 * (vec3(texture(u_y1, t1).r, texture(u_uv1, t1).rg) - u_off1), 0.0, 1.0) * inside(t1);\n\
+  t0.x = mix(t0.x, 1.0 - t0.x, u_flip);\n\
+  t1.x = mix(t1.x, 1.0 - t1.x, u_flip);\n\
+  vec3 a = grey(clamp(u_mat0 * (vec3(texture(u_y0, t0).r, texture(u_uv0, t0).rg) - u_off0), 0.0, 1.0)) * inside(t0);\n\
+  vec3 b = grey(clamp(u_mat1 * (vec3(texture(u_y1, t1).r, texture(u_uv1, t1).rg) - u_off1), 0.0, 1.0)) * inside(t1);\n\
   if (u_mode == 0) {\n\
     f_color = vec4(clamp(abs(a - b) * u_gain, 0.0, 1.0), 1.0);\n\
   } else {\n\
@@ -192,7 +207,7 @@ impl Gpu {
 
     fn program(&mut self, gl: &glow::Context) -> Option<&Program> {
         if self.program.is_none() {
-            self.program = Some(unsafe { Program::new(gl, SINGLE_FS, &["u_y", "u_uv", "u_mat", "u_off", "u_alpha"]) });
+            self.program = Some(unsafe { Program::new(gl, SINGLE_FS, &["u_y", "u_uv", "u_mat", "u_off", "u_alpha", "u_flip", "u_gray", "u_map"]) });
         }
         self.program.as_ref()?.as_ref().ok()
     }
@@ -200,7 +215,8 @@ impl Gpu {
     fn pair(&mut self, gl: &glow::Context) -> Option<&Program> {
         if self.pair.is_none() {
             let names = [
-                "u_y0", "u_uv0", "u_y1", "u_uv1", "u_mat0", "u_mat1", "u_off0", "u_off1", "u_map0", "u_map1", "u_mode", "u_gain", "u_tint", "u_alpha",
+                "u_y0", "u_uv0", "u_y1", "u_uv1", "u_mat0", "u_mat1", "u_off0", "u_off1", "u_map0", "u_map1", "u_mode", "u_gain", "u_tint", "u_alpha", "u_flip",
+                "u_gray",
             ];
             let p = unsafe { Program::new(gl, PAIR_FS, &names) };
             if let Err(_e) = &p {
@@ -306,7 +322,7 @@ impl Surface {
         Some(planes.color)
     }
 
-    unsafe fn draw(&self, gl: &glow::Context, prog: &Program, alpha: f32) {
+    unsafe fn draw(&self, gl: &glow::Context, prog: &Program, alpha: f32, look: Look, map: [f32; 4]) {
         unsafe {
             let Some(color) = self.bind(gl, 0) else { return };
             let (m, off) = yuv_to_rgb(color);
@@ -316,13 +332,34 @@ impl Surface {
             gl.uniform_matrix_3_f32_slice(prog.u("u_mat"), false, &m);
             gl.uniform_3_f32(prog.u("u_off"), off[0], off[1], off[2]);
             gl.uniform_1_f32(prog.u("u_alpha"), alpha);
+            gl.uniform_4_f32(prog.u("u_map"), map[0], map[1], map[2], map[3]);
+            look.set(gl, prog);
             prog.draw_quad(gl);
         }
     }
 }
 
-/// Paint callback drawing `surface` into `rect` with the given opacity.
-pub fn paint(rect: Rect, surface: Arc<Mutex<Surface>>, gpu: Arc<Mutex<Gpu>>, alpha: f32) -> egui::PaintCallback {
+impl Look {
+    unsafe fn set(self, gl: &glow::Context, prog: &Program) {
+        let on = |b: bool| if b { 1.0 } else { 0.0 };
+        unsafe {
+            gl.uniform_1_f32(prog.u("u_flip"), on(self.flip));
+            gl.uniform_1_f32(prog.u("u_gray"), on(self.gray));
+        }
+    }
+}
+
+/// Where a part of the screen, `shown`, is in a picture drawn at `rect`: tc = v_tc * xy + zw.
+/// GL clamps the viewport to the window, so a zoomed-in picture is drawn as the part shown.
+fn map(shown: Rect, rect: Rect) -> [f32; 4] {
+    let (w, h) = (rect.width().max(1.0), rect.height().max(1.0));
+    [shown.width() / w, shown.height() / h, (shown.left() - rect.left()) / w, (shown.top() - rect.top()) / h]
+}
+
+/// Paint callback drawing `surface` into `rect` with the given opacity, only inside `clip`.
+pub fn paint(rect: Rect, clip: Rect, surface: Arc<Mutex<Surface>>, gpu: Arc<Mutex<Gpu>>, alpha: f32, look: Look) -> egui::PaintCallback {
+    let shown = rect.intersect(clip);
+    let map = map(shown, rect);
     let callback = egui_glow::CallbackFn::new(move |_info, painter| {
         let gl = painter.gl();
         let mut gpu = lock(&gpu);
@@ -332,12 +369,12 @@ pub fn paint(rect: Rect, surface: Arc<Mutex<Surface>>, gpu: Arc<Mutex<Gpu>>, alp
         let mut s = lock(&surface);
         let uploaded = unsafe { s.upload(gl) };
         match uploaded {
-            Ok(()) => unsafe { s.draw(gl, gpu.program(gl).unwrap(), alpha) },
+            Ok(()) => unsafe { s.draw(gl, gpu.program(gl).unwrap(), alpha, look, map) },
             // Treat upload failures like a missing shader path.
             Err(e) => gpu.program = Some(Err(e)),
         }
     });
-    egui::PaintCallback { rect, callback: Arc::new(callback) }
+    egui::PaintCallback { rect: shown, callback: Arc::new(callback) }
 }
 
 /// How two pictures are combined by [`paint_pair`].
@@ -350,10 +387,10 @@ pub enum PairMode {
 }
 
 /// Paint callback combining two pictures in `rect`; `rects` are where each one is on screen
-/// (they may differ in size; outside its own rect a picture is black).
-pub fn paint_pair(rect: Rect, surfaces: [Arc<Mutex<Surface>>; 2], rects: [Rect; 2], gpu: Arc<Mutex<Gpu>>, mode: PairMode) -> egui::PaintCallback {
-    let map = |r: Rect| [rect.width() / r.width().max(1.0), rect.height() / r.height().max(1.0), (rect.left() - r.left()) / r.width().max(1.0), (rect.top() - r.top()) / r.height().max(1.0)];
-    let maps = [map(rects[0]), map(rects[1])];
+/// (they may differ in size; outside its own rect a picture is black). `rect` is best kept to
+/// the part on screen. Each picture is mirrored with `look` around its own middle.
+pub fn paint_pair(rect: Rect, surfaces: [Arc<Mutex<Surface>>; 2], rects: [Rect; 2], gpu: Arc<Mutex<Gpu>>, mode: PairMode, look: Look) -> egui::PaintCallback {
+    let maps = [map(rect, rects[0]), map(rect, rects[1])];
     let callback = egui_glow::CallbackFn::new(move |_info, painter| {
         let gl = painter.gl();
         let mut gpu = lock(&gpu);
@@ -395,6 +432,7 @@ pub fn paint_pair(rect: Rect, surfaces: [Arc<Mutex<Surface>>; 2], rects: [Rect; 
                     gl.uniform_3_f32(prog.u("u_tint"), tint[0], tint[1], tint[2]);
                 }
             }
+            look.set(gl, prog);
             prog.draw_quad(gl);
         }
     });

@@ -53,6 +53,10 @@ pub enum Icon {
     Difference,
     /// Ghosts of the neighbouring frames.
     Onion,
+    /// Mirror left to right.
+    Flip,
+    /// Shades of grey.
+    Gray,
 }
 
 fn tri(p: &Painter, pts: [Pos2; 3], color: Color32) {
@@ -160,6 +164,24 @@ pub fn paint_icon(p: &Painter, c: Pos2, s: f32, icon: Icon, color: Color32) {
             p.circle_stroke(at(-0.3, 0.0), s * 0.6, thin);
             p.circle_stroke(at(0.3, 0.0), s * 0.6, thin);
             p.circle_filled(at(0.0, 0.0), s * 0.22, color);
+        }
+        Icon::Flip => {
+            tri(p, [at(-0.2, -0.7), at(-0.2, 0.7), at(-0.95, 0.7)], color);
+            let ghost = Stroke::new(thin.width, color.gamma_multiply(0.8));
+            p.add(Shape::closed_line(vec![at(0.2, -0.7), at(0.2, 0.7), at(0.95, 0.7)], ghost));
+            for k in 0..4 {
+                let y = -0.9 + k as f32 * 0.5;
+                p.line_segment([at(0.0, y), at(0.0, y + 0.28)], thin);
+            }
+        }
+        Icon::Gray => {
+            p.circle_stroke(at(0.0, 0.0), s * 0.8, thin);
+            let mut half = vec![at(0.0, -0.8)];
+            for k in 0..=12 {
+                let a = -std::f32::consts::FRAC_PI_2 - std::f32::consts::PI * k as f32 / 12.0;
+                half.push(at(0.8 * a.cos(), 0.8 * a.sin()));
+            }
+            p.add(Shape::convex_polygon(half, color, Stroke::NONE));
         }
         Icon::Onion => {
             let r = s * 0.12;

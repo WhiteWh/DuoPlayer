@@ -34,6 +34,7 @@ DuoPlayer checks for new versions at startup. When there is one, an **Update** b
 - **Autosave**: review folders and projects save themselves as you work, and the app reopens what you had open when it starts again.
 - **Export** to MP4 (H.264): exports the side-by-side or overlay result (opacity, wipe or difference) with trim, speed and layers applied. It can use the original or a smaller size and a frame rate of your choice.
 - **Comment status**: a comment is open (to fix), fixed (the agent says so, with a note on what it did) or accepted. Accept or reopen it with one click in the layer list.
+- **Looking closer**: zoom and pan both videos together, mirror the picture to see poses and silhouettes fresh, or show it in shades of grey to judge values. Only on screen: comments are drawn on the real frame and exports are unchanged.
 - **AI agents**: an agent such as Claude Code or Codex reads your comments with their frames and screenshots, adds its new render as the next version, marks what it fixed and replies. It works through `duo.exe` from the command line or as an MCP server. See [Working with an AI agent](#working-with-an-ai-agent).
 - **Updates** from GitHub releases, from inside the app.
 - **Interface languages**: English and Russian (Settings → Language).
@@ -55,6 +56,11 @@ DuoPlayer checks for new versions at startup. When there is one, an **Update** b
 | ↑ / ↓ | overlay: opacity of B, wipe line or difference gain |
 | W / X | overlay: wipe / difference (again: back to opacity) |
 | O | onion skin |
+| Wheel / + / − | zoom in and out (at the pointer) |
+| Middle button drag | move the picture (left button too when zoomed in and not drawing) |
+| Z or 0 | fit the picture again |
+| H | mirror the picture left to right |
+| G | shades of grey |
 | [ / ] | previous / next pair of versions |
 | S | swap A and B |
 | L | loop |
