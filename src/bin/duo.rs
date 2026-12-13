@@ -71,7 +71,8 @@ REPLY AND CONTROL
                                  adds a comment (a layer) shown on those frames; X, Y in 0..1.
                                  Prints its id
   delete ID                      removes a comment
-  open FILE [FILE]               opens one or two videos (A, B) or a .duo project
+  open FILE [FILE]               opens one or two videos (A, B) or a .duo project. open (with a
+                                 file or a folder) starts DuoPlayer if it is not running
   reload                         reopens the videos from disk after you render a new version;
                                  comments and trims stay
   seek [--video A|B] (--frame N | --time S)
@@ -113,6 +114,88 @@ fn info_file() -> Option<PathBuf> {
 }
 
 const NOT_RUNNING: &str = "DuoPlayer is not running (start it), or agents are turned off in its Help menu";
+const AGENTS_OFF: &str = "DuoPlayer is running but does not let agents connect: turn on Let AI agents connect in its Help menu";
+
+/// Whether a DuoPlayer process runs, whether or not it answers.
+fn app_running() -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    std::process::Command::new("tasklist")
+        .args(["/FI", "IMAGENAME eq DuoPlayer.exe", "/NH"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).to_ascii_lowercase().contains("duoplayer.exe"))
+}
+
+/// Starts the DuoPlayer.exe next to this duo.exe on `files` (a project, a folder, or videos for A
+/// and B), when no DuoPlayer runs, and waits until it answers.
+fn start_app(files: &[String]) -> Result<Conn, String> {
+    if app_running() {
+        return Err(AGENTS_OFF.into());
+    }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("DuoPlayer.exe");
+    if !exe.exists() {
+        return Err(format!("{NOT_RUNNING}. DuoPlayer.exe is not next to duo.exe, so duo cannot start it"));
+    }
+    // Detached, with no standard handles: under `duo mcp` it must not hold the client's pipes, and
+    // it outlives the client's job when the job lets it.
+    use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
+    const DETACHED_PROCESS: u32 = 0x8;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x200;
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+    let spawn = |flags: u32| {
+        std::process::Command::new(&exe)
+            .args(files)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(flags)
+            .spawn()
+    };
+    // Every inheritable handle goes to the child, not only the ones given: keep ours (the
+    // client's pipes) out of it, or the client waits for them to close as long as DuoPlayer runs.
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetStdHandle(which: u32) -> isize;
+        fn SetHandleInformation(handle: isize, mask: u32, flags: u32) -> i32;
+    }
+    for which in [-10i32, -11, -12] {
+        // SAFETY: plain Win32 calls on this process's standard handles.
+        unsafe {
+            SetHandleInformation(GetStdHandle(which as u32), 1, 0);
+        }
+    }
+    let flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
+    spawn(flags | CREATE_BREAKAWAY_FROM_JOB).or_else(|_| spawn(flags)).map_err(|e| format!("{}: {e}", exe.display()))?;
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(20) {
+        std::thread::sleep(Duration::from_millis(300));
+        if let Ok(conn) = Conn::locate(None, None) {
+            if conn.try_json("GET", "/v1/status", None, Duration::from_secs(3)).is_ok() {
+                return Ok(conn);
+            }
+        }
+    }
+    Err("DuoPlayer was started but does not answer: are agents turned off in its Help menu?".into())
+}
+
+/// Opens `files` in the running app, or starts the app on them. A single folder is opened as a
+/// review folder.
+fn open_files(port: Option<u16>, token: Option<String>, files: &[String]) -> Result<Value, (i32, String)> {
+    let body = match files {
+        [one] if Path::new(one).is_dir() => json!({ "folder": one }),
+        _ => json!({ "files": files }),
+    };
+    let tried = Conn::locate(port, token.clone()).map_err(|e| (2, e)).and_then(|c| c.try_json("POST", "/v1/open", Some(&body), Duration::from_secs(30)));
+    match tried {
+        Err((2, e)) if e == NOT_RUNNING && port.is_none() && token.is_none() => {
+            let conn = start_app(files).map_err(|e| (2, e))?;
+            conn.try_json("GET", "/v1/status", None, Duration::from_secs(30))
+        }
+        other => other,
+    }
+}
 
 impl Conn {
     fn find(args: &mut Args) -> Conn {
@@ -260,6 +343,22 @@ fn main() {
         let token = args.opt("--token");
         args.done();
         mcp::serve(port, token);
+        return;
+    }
+    if cmd == "open" {
+        // Starts DuoPlayer when it is not running.
+        let port = args.opt("--port").and_then(|p| p.parse().ok());
+        let token = args.opt("--token");
+        let files: Vec<String> = args
+            .rest()
+            .iter()
+            .map(|f| std::path::absolute(f).map(|p| p.display().to_string()).unwrap_or_else(|_| f.clone()))
+            .collect();
+        let folder = matches!(files.as_slice(), [one] if Path::new(one).is_dir());
+        if !folder && (files.is_empty() || files.len() > 2) {
+            fail(1, "duo open VIDEO [VIDEO], duo open PROJECT.duo or duo open FOLDER");
+        }
+        print(&open_files(port, token, &files).unwrap_or_else(|(code, e)| fail(code, e)));
         return;
     }
     let conn = Conn::find(&mut args);
@@ -498,23 +597,6 @@ fn main() {
             let [id] = id.as_slice() else { fail(1, "duo delete ID [--item ITEM]") };
             let q = item.map(|i| format!("?item={i}")).unwrap_or_default();
             print(&conn.json("DELETE", &format!("/v1/comments/{id}{q}"), None));
-        }
-        "open" => {
-            let files: Vec<String> = args
-                .rest()
-                .iter()
-                .map(|f| std::path::absolute(f).map(|p| p.display().to_string()).unwrap_or_else(|_| f.clone()))
-                .collect();
-            if let [one] = files.as_slice() {
-                if Path::new(one).is_dir() {
-                    print(&conn.json("POST", "/v1/open", Some(&json!({ "folder": one }))));
-                    return;
-                }
-            }
-            if files.is_empty() || files.len() > 2 {
-                fail(1, "duo open VIDEO [VIDEO], duo open PROJECT.duo or duo open FOLDER");
-            }
-            print(&conn.json("POST", "/v1/open", Some(&json!({ "files": files }))));
         }
         "reload" | "play" | "pause" => {
             args.done();

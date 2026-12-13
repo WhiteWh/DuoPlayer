@@ -8,7 +8,7 @@ DuoPlayer is portable: there is nothing to install. Decoding is done by Windows 
 
 ## Download
 
-Get `DuoPlayer.exe` from the [latest release](https://github.com/WhiteWh/DuoPlayer/releases/latest) and run it. Put `duo.exe` from the same release next to it if you work with AI agents. The zip has both, with this README and the license.
+Get `DuoPlayer.exe` from the [latest release](https://github.com/WhiteWh/DuoPlayer/releases/latest) and run it. Put `duo.exe` from the same release next to it if you work with AI agents. The zip has both, with this README and the license. For Claude Code and Claude Desktop there is a plugin and an MCP bundle: see [MCP server](#mcp-server).
 
 DuoPlayer checks for new versions at startup. When there is one, an **Update** button appears in the title bar: it downloads the new version, checks its SHA-256 against the release, and restarts into it. You can turn the check off in Help.
 
@@ -149,11 +149,16 @@ Coordinates are fractions of the video frame, `[0,0]` at the top left and `[1,1]
 
 ### MCP server
 
-`duo mcp` serves the same as [Model Context Protocol](https://modelcontextprotocol.io) tools over stdio, for agents that prefer tools to a command line. For Claude Code:
+`duo mcp` serves the same as [Model Context Protocol](https://modelcontextprotocol.io) tools over stdio, for agents that prefer tools to a command line. Its `open` tool starts DuoPlayer when it is not running.
 
-```
-claude mcp add duoplayer -- "C:\path\to\duo.exe" mcp
-```
+- **Claude Code**: install the plugin, which brings the MCP server and a `/duoplayer:review` skill that runs review rounds:
+  ```
+  claude plugin marketplace add WhiteWh/DuoPlayer
+  claude plugin install duoplayer@duoplayer
+  ```
+  On Claude Code 2.1.275 or later, in a session: `/plugin install duoplayer --marketplace WhiteWh/DuoPlayer`.
+- **Claude Desktop** and other clients that take MCP bundles: download `DuoPlayer.mcpb` from the [latest release](https://github.com/WhiteWh/DuoPlayer/releases/latest) and open it (in Claude Desktop: Settings → Extensions). It holds both `DuoPlayer.exe` and `duo.exe`.
+- **Any other MCP client**: run `duo.exe mcp` over stdio, e.g. `claude mcp add duoplayer -- "C:\path\to\duo.exe" mcp`.
 
 The tools: `status`, `get_comments` (with a `status` filter), `get_shot` (returns the frame as an image), `add_comment`, `set_comment_status`, `delete_comment`, `wait_for_user`, `list_items`, `open_item`, `set_item_status`, `add_item`, `add_version`, `compare_versions`, `open`, `reload`, `seek`. Replies are signed with the MCP client's name.
 

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::{Conn, query};
+use super::{Conn, NOT_RUNNING, open_files, query};
 
 const VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
 const LATEST: &str = "2025-06-18";
@@ -81,9 +81,15 @@ pub fn serve(port: Option<u16>, token: Option<String>) {
                 calls.push(std::thread::spawn(move || {
                     let name = params["name"].as_str().unwrap_or("").to_owned();
                     let args = params.get("arguments").cloned().unwrap_or(json!({}));
-                    let result = match Conn::locate(port, token) {
-                        Ok(conn) => call(&conn, &name, &args, &author),
-                        Err(e) => Err(e),
+                    let result = if name == "open" {
+                        // Starts DuoPlayer when it is not running.
+                        open_tool(port, token, &args)
+                    } else {
+                        match Conn::locate(port, token) {
+                            Ok(conn) => call(&conn, &name, &args, &author),
+                            Err(e) => Err(e),
+                        }
+                        .map_err(|e| if e == NOT_RUNNING { format!("{e}. The open tool starts it on a video, a project or a folder.") } else { e })
                     };
                     let result = match result {
                         Ok(content) => json!({ "content": content, "isError": false }),
@@ -232,11 +238,21 @@ fn call(conn: &Conn, name: &str, args: &Value, author: &str) -> Result<Vec<Value
             Ok(text(&post(conn, "/v1/versions", &body)?))
         }
         "compare_versions" => Ok(text(&post(conn, "/v1/versions/show", &pick(args, &["a", "b", "item"]))?)),
-        "open" => Ok(text(&post(conn, "/v1/open", &pick(args, &["files", "folder"]))?)),
         "reload" => Ok(text(&post(conn, "/v1/reload", &json!({}))?)),
         "seek" => Ok(text(&post(conn, "/v1/seek", &pick(args, &["video", "frame", "time"]))?)),
         other => Err(format!("unknown tool {other}")),
     }
+}
+
+fn open_tool(port: Option<u16>, token: Option<String>, args: &Value) -> Result<Vec<Value>, String> {
+    let mut files: Vec<String> = args["files"].as_array().into_iter().flatten().filter_map(|f| f.as_str().map(str::to_owned)).collect();
+    if let Some(folder) = args["folder"].as_str().filter(|f| !f.is_empty()) {
+        files = vec![folder.to_owned()];
+    }
+    if files.is_empty() || files.len() > 2 {
+        return Err("give files (one or two videos, or a .duo project) or folder".into());
+    }
+    open_files(port, token, &files).map(|v| text(&v)).map_err(|(_, e)| e)
 }
 
 fn tools() -> Vec<Value> {
@@ -361,7 +377,7 @@ fn tools() -> Vec<Value> {
         tool(
             "open",
             "Open videos or a folder",
-            "Opens one or two videos (A, B) or a .duo project, or a folder of clips to review.",
+            "Opens one or two videos (A, B) or a .duo project, or a folder of clips to review. Starts DuoPlayer when it is not running.",
             json!({ "files": { "type": "array", "items": { "type": "string" }, "maxItems": 2 }, "folder": { "type": "string" } }),
             &[],
             &rw,

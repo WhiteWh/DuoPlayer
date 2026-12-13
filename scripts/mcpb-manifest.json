@@ -1,0 +1,34 @@
+{
+  "manifest_version": "0.3",
+  "name": "duoplayer",
+  "display_name": "DuoPlayer",
+  "version": "filled in by package.ps1",
+  "description": "Review animation renders with a person: read their comments on the frames, add your fix as the next version, mark what you fixed.",
+  "long_description": "DuoPlayer is a portable Windows video player for comparing two videos (side by side, wipe, difference, onion skin) and commenting them with drawings and text tied to frame ranges.\n\nThis extension lets Claude work with the person reviewing the renders: it waits until they press **Send to agent**, reads their comments with a picture of each frame, renders the fix as the next version (`walk_v2.mp4`), which opens next to the previous one, and marks the comments it fixed with a note. The person compares, accepts or reopens, and sends the next round.\n\nThe extension includes DuoPlayer itself: the `open` tool starts it on a video, a project or a folder of clips. Everything stays on this computer; the player talks to the extension over 127.0.0.1 only.",
+  "author": {
+    "name": "WhiteWh",
+    "url": "https://github.com/WhiteWh"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/WhiteWh/DuoPlayer.git"
+  },
+  "homepage": "https://github.com/WhiteWh/DuoPlayer",
+  "documentation": "https://github.com/WhiteWh/DuoPlayer#working-with-an-ai-agent",
+  "support": "https://github.com/WhiteWh/DuoPlayer/issues",
+  "icon": "icon.png",
+  "server": {
+    "type": "binary",
+    "entry_point": "server/duo.exe",
+    "mcp_config": {
+      "command": "${__dirname}/server/duo.exe",
+      "args": ["mcp"]
+    }
+  },
+  "tools": [],
+  "keywords": ["video", "animation", "review", "comments", "compare", "frames", "render", "player"],
+  "license": "GPL-3.0-or-later",
+  "compatibility": {
+    "platforms": ["win32"]
+  }
+}

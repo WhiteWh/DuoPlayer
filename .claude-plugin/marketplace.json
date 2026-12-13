@@ -1,0 +1,15 @@
+{
+  "name": "duoplayer",
+  "description": "DuoPlayer: review animation renders with your agent",
+  "owner": {
+    "name": "WhiteWh",
+    "url": "https://github.com/WhiteWh"
+  },
+  "plugins": [
+    {
+      "name": "duoplayer",
+      "source": "./plugin",
+      "description": "Review animation renders with the person in DuoPlayer: read their comments on frames, add your fix as the next version, mark what you fixed."
+    }
+  ]
+}
