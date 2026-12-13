@@ -4,6 +4,8 @@ Play two videos at once on Windows, side by side or one over the other, to compa
 
 DuoPlayer is portable: there is nothing to install. Decoding is done by Windows Media Foundation.
 
+![Two versions of a shot side by side in a review folder, with comments, their status and the agent's note](docs/screenshots/review.png)
+
 ## Download
 
 Get `DuoPlayer.exe` from the [latest release](https://github.com/WhiteWh/DuoPlayer/releases/latest) and run it. Put `duo.exe` from the same release next to it if you work with AI agents. The zip has both, with this README and the license.
@@ -35,6 +37,11 @@ DuoPlayer checks for new versions at startup. When there is one, an **Update** b
 - **AI agents**: an agent such as Claude Code or Codex reads your comments with their frames and screenshots, adds its new render as the next version, marks what it fixed and replies. It works through `duo.exe` from the command line or as an MCP server. See [Working with an AI agent](#working-with-an-ai-agent).
 - **Updates** from GitHub releases, from inside the app.
 - **Interface languages**: English and Russian (Settings → Language).
+
+| Wipe | Difference | Onion skin |
+| --- | --- | --- |
+| ![Wipe between v1 and v2](docs/screenshots/wipe.png) | ![Difference of v1 and v2](docs/screenshots/difference.png) | ![Onion skin around a bounce](docs/screenshots/onion.png) |
+| A on the left of the line, B on the right | black where the versions match | the frames before (red) and after (blue) |
 
 ## Keyboard shortcuts
 
@@ -231,28 +238,3 @@ DuoPlayer is free software: you can redistribute it and/or modify it under the t
 DuoPlayer is free. If it saves you time at work, please consider a donation in crypto tokens: it keeps the project going.
 
 Donation addresses will be listed here soon.
-
----
-
-## Кратко по-русски
-
-DuoPlayer — плеер для Windows, который показывает два видео одновременно: рядом или наложением — с прозрачностью, шторкой или разницей кадров.
-
-Возможности:
-- режим одного видео — разбирать один ролик отдельно;
-- у каждого видео своё начало, конец и скорость;
-- пошаговый просмотр по кадрам и мгновенная перемотка в обе стороны;
-- слои с рисованием и текстовыми комментариями поверх видео, каждый на заданном диапазоне кадров;
-- версии: у ролика хранятся все его рендеры; новая версия встаёт в B, прежняя — в A, любые две можно сравнить (меню у имени видео, `[` / `]`); файлы `walk_v2.mp4`, `walk_v3.mp4` рядом с `walk.mp4` сами становятся версиями одного ролика;
-- статусы комментариев: открыт → исправлен (агент пишет, что сделал) → принят; принять или вернуть — одним кликом по значку в списке слоёв;
-- луковая кожа (O): на паузе слабо видны соседние кадры — красным предыдущие, синим следующие;
-- проекты `.duo` — со ссылками на видео или со встроенными видео;
-- экспорт результата в MP4;
-- работа вместе с ИИ-агентом: агент через `duo.exe` забирает ваши комментарии с привязкой к кадрам и скриншотами, добавляет новый рендер версией (`duo version`), отмечает исправленное (`duo fixed`) и отвечает (Справка → «Скопировать инструкцию для агента», в списке слоёв — «Отправить агенту»); `duo mcp` — то же самое как MCP-сервер (`claude mcp add duoplayer -- "путь\duo.exe" mcp`);
-- папки на просмотр: откройте папку с роликами от ИИ-агента или коллеги — слева появится список с превью, отметками «просмотрено» и кнопкой «Готово — следующий» (Ctrl+Enter); новые файлы в папке появляются сами, всё сохраняется в папке (`duoplayer-review.json`), агент забирает комментарии по всем роликам через `duo comments --all`;
-- автосохранение: папки и проекты сохраняются сами, при запуске открывается то, что было открыто; перерендеренное видео подхватывается само;
-- обновление из релизов GitHub прямо из приложения.
-
-Установка не нужна: скачайте `DuoPlayer.exe` (и `duo.exe` для агентов) со [страницы релизов](https://github.com/WhiteWh/DuoPlayer/releases/latest). Язык интерфейса меняется в настройках. Лицензия — GNU GPL v3 или новее.
-
-DuoPlayer бесплатен. Если он экономит вам время, поддержите проект донатом в криптотокенах — адреса скоро появятся в разделе [Support](#support).
