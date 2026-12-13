@@ -30,6 +30,7 @@ mod project;
 mod render;
 #[cfg(debug_assertions)]
 mod script;
+mod sequence;
 mod settings;
 mod stream;
 mod text_render;

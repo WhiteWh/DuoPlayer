@@ -425,6 +425,7 @@ fn blit(pic: &Picture, canvas: &mut [u8], w: usize, h: usize, rect: [f32; 4], al
     let taps_y = scale_y.ceil().clamp(1.0, 4.0) as usize;
     let k = coefficients(pic.color);
     let (cw, ch) = pic.chroma_size();
+    let step = pic.chroma_step() as f32;
     let rows_per = (y1 - y0).div_ceil(threads);
     let region = &mut canvas[y0 * w * 4..y1 * w * 4];
     std::thread::scope(|scope| {
@@ -441,7 +442,7 @@ fn blit(pic: &Picture, canvas: &mut [u8], w: usize, h: usize, rect: [f32; 4], al
                             for tx in 0..taps_x {
                                 let fx = ((x as f32 + (tx as f32 + 0.5) / taps_x as f32) - rx) * scale_x - 0.5;
                                 yy += bilinear(&pic.y, pic.width, pic.height, 1, 0, fx, fy);
-                                let (cx, cy) = ((fx + 0.5) / 2.0 - 0.5, (fy + 0.5) / 2.0 - 0.5);
+                                let (cx, cy) = ((fx + 0.5) / step - 0.5, (fy + 0.5) / step - 0.5);
                                 uu += bilinear(&pic.uv, cw, ch, 2, 0, cx, cy);
                                 vv += bilinear(&pic.uv, cw, ch, 2, 1, cx, cy);
                             }
@@ -568,6 +569,12 @@ impl Encoder {
             out.SetUINT64(&MF_MT_FRAME_RATE, rate)?;
             out.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1)?;
             out.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?;
+            // The colours as converted (see `to_nv12`), in the stream: players otherwise guess
+            // BT.601 for small pictures.
+            out.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
+            out.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)?;
+            out.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)?;
+            out.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32)?;
             let stream = writer.AddStream(&out)?;
 
             let input = MFCreateMediaType()?;
@@ -719,6 +726,69 @@ mod tests {
                 _ => assert!(brightest > 100, "the wipe shows the video"),
             }
         }
+    }
+
+    /// An image sequence exports like a video: every frame, in order, in colour.
+    #[test]
+    fn export_sequence() {
+        let dir = std::env::temp_dir().join(format!("duo-seq-export-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (w, h, n) = (384usize, 216usize, 12usize);
+        for k in 0..n {
+            // Red, brighter frame by frame; frame index in the top-left blocks (see frame_index).
+            let mut rgb = vec![0u8; w * h * 3];
+            for y in 0..h {
+                for x in 0..w {
+                    let i = (y * w + x) * 3;
+                    rgb[i] = 120 + k as u8 * 10;
+                    rgb[i + 1] = 40;
+                    rgb[i + 2] = 40;
+                }
+            }
+            for b in 0..12 {
+                if (k >> (11 - b)) & 1 == 1 {
+                    for y in 8..24 {
+                        for x in b * 32 + 8..b * 32 + 24 {
+                            rgb[(y * w + x) * 3..(y * w + x) * 3 + 3].copy_from_slice(&[255, 255, 255]);
+                        }
+                    }
+                }
+            }
+            let f = std::fs::File::create(dir.join(format!("seq_{:04}.png", k + 1))).unwrap();
+            let mut enc = png::Encoder::new(std::io::BufWriter::new(f), w as u32, h as u32);
+            enc.set_color(png::ColorType::Rgb);
+            enc.write_header().unwrap().write_image_data(&rgb).unwrap();
+        }
+        let first = dir.join("seq_0001.png");
+        let ia = input(first.to_str().unwrap());
+        assert_eq!((ia.info.width, ia.info.height, ia.info.last_frame()), (w, h, n as i64 - 1));
+        let out = dir.join("out.mp4");
+        let fps = fps_fraction(ia.info.fps);
+        let s = Settings { mode: ViewMode::Single, opacity: 0.5, blend: Default::default(), wipe: 0.5, gain: 1.0, height: None, fps, layers: false, path: out.clone() };
+        run(&[Some(ia), None], &s, &Progress::default()).unwrap();
+        let (mut src, info) = unsafe { Source::open(&MediaSource::File(out.clone())).unwrap() };
+        let pool = Arc::new(BufferPool::default());
+        let mut seen = Vec::new();
+        loop {
+            match src.read(info.frame_dur()).unwrap() {
+                Read::Frame(sm) => {
+                    let pic = src.convert(&sm, &pool).unwrap();
+                    let img = crate::render::to_color_image(&pic);
+                    let c = img.pixels()[(h / 2) * pic.width + pic.width / 2];
+                    seen.push((frame_index(&pic), c.r()));
+                }
+                Read::Again => {}
+                Read::End => break,
+            }
+        }
+        println!("{seen:?}");
+        assert_eq!(seen.iter().map(|s| s.0).collect::<Vec<_>>(), (0..n).collect::<Vec<_>>());
+        // The first frame exactly (BT.709 signalled in the stream); the encoder may lag a
+        // little behind small changes of a flat colour.
+        for (k, (_, r)) in seen.iter().enumerate() {
+            assert!(r.abs_diff(120 + k as u8 * 10) <= if k == 0 { 2 } else { 12 }, "frame {k}: red {r}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

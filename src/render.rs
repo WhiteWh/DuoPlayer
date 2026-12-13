@@ -37,14 +37,15 @@ fn yuv_to_rgb(c: ColorSpace) -> ([f32; 9], [f32; 3]) {
 pub fn to_color_image(p: &Picture) -> ColorImage {
     let (m, off) = yuv_to_rgb(p.color);
     let (cw, _) = p.chroma_size();
+    let step = p.chroma_step();
     let mut px = Vec::with_capacity(p.width * p.height);
     for row in 0..p.height {
         let yr = &p.y[row * p.width..(row + 1) * p.width];
-        let cr = &p.uv[(row / 2) * cw * 2..];
+        let cr = &p.uv[(row / step) * cw * 2..];
         for (x, &yv) in yr.iter().enumerate() {
             let y = yv as f32 / 255.0 - off[0];
-            let u = cr[(x / 2) * 2] as f32 / 255.0 - off[1];
-            let v = cr[(x / 2) * 2 + 1] as f32 / 255.0 - off[2];
+            let u = cr[(x / step) * 2] as f32 / 255.0 - off[1];
+            let v = cr[(x / step) * 2 + 1] as f32 / 255.0 - off[2];
             let ch = |i: usize| ((m[i] * y + m[3 + i] * u + m[6 + i] * v).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
             px.push(Color32::from_rgb(ch(0), ch(1), ch(2)));
         }
@@ -232,6 +233,8 @@ struct Planes {
     y: glow::Texture,
     uv: glow::Texture,
     size: (usize, usize),
+    /// Size of the chroma plane: half or full (stills).
+    chroma: (usize, usize),
     color: ColorSpace,
     valid: bool,
 }
@@ -278,11 +281,11 @@ impl Surface {
                     Ok(t)
                 };
                 let (y, uv) = (tex()?, tex()?);
-                self.planes = Some(Planes { y, uv, size: (0, 0), color: pic.color, valid: false });
+                self.planes = Some(Planes { y, uv, size: (0, 0), chroma: (0, 0), color: pic.color, valid: false });
             }
             let planes = self.planes.as_mut().unwrap();
-            let realloc = planes.size != (pic.width, pic.height);
             let (cw, ch) = pic.chroma_size();
+            let realloc = planes.size != (pic.width, pic.height) || planes.chroma != (cw, ch);
             gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
             gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
             for (tex, w, h, internal, format, data) in [
@@ -300,6 +303,7 @@ impl Surface {
             }
             gl.bind_texture(glow::TEXTURE_2D, None);
             planes.size = (pic.width, pic.height);
+            planes.chroma = (cw, ch);
             planes.color = pic.color;
             planes.valid = true;
             let err = gl.get_error();

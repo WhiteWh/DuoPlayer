@@ -203,7 +203,7 @@ impl App {
                         .enumerate()
                         .find(|(i, s)| s.source.is_some() && (d.mode != ViewMode::Single || *i == self.single))
                         .map(|(_, s)| s)
-                        .and_then(|s| std::path::Path::new(&s.name).file_stem().map(|n| n.to_string_lossy().into_owned()))
+                        .and_then(|s| crate::sequence::stem(std::path::Path::new(&s.name)))
                         .unwrap_or_else(|| "DuoPlayer".into()),
                 };
                 let mut dialog = rfd::FileDialog::new()

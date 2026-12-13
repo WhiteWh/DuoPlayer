@@ -259,7 +259,7 @@ impl ProjectData {
 pub fn previous_version(versions: &[(u64, String)], new_name: &str, shown: [Option<u64>; 2]) -> Option<u64> {
     let shot = |n: &str| match version_of(Path::new(n)) {
         Some((base, k)) => (base.to_lowercase(), k),
-        None => (Path::new(n).file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default(), 0),
+        None => (crate::sequence::stem(Path::new(n)).unwrap_or_default().to_lowercase(), 0),
     };
     let (base, _) = shot(new_name);
     let same = versions.iter().filter(|(_, n)| shot(n).0 == base).max_by_key(|(id, n)| (shot(n).1, *id)).map(|(id, _)| *id);
@@ -269,7 +269,8 @@ pub fn previous_version(versions: &[(u64, String)], new_name: &str, shown: [Opti
 /// The version a file name names: "walk_v3.mp4" is version 3 of "walk". Separators: _ - . or
 /// a space; "v" in either case.
 pub fn version_of(path: &Path) -> Option<(String, u32)> {
-    let stem = path.file_stem()?.to_string_lossy().into_owned();
+    // Of an image sequence, the name without the frame number: "walk_v2" of walk_v2_0001.png.
+    let stem = crate::sequence::stem(path)?;
     let digits = stem.len() - stem.trim_end_matches(|c: char| c.is_ascii_digit()).len();
     if digits == 0 || digits > 6 {
         return None;
@@ -403,7 +404,7 @@ pub fn normalize(p: &Path) -> PathBuf {
 pub fn linked_slot(path: &Path, dir: &Path) -> SlotData {
     let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     SlotData {
-        name: abs.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+        name: crate::sequence::display_name(&abs),
         path: Some(abs.display().to_string()),
         relative: relative_to(&abs, dir).map(|r| r.display().to_string()),
         embedded: None,
@@ -537,14 +538,18 @@ fn save(
             && sources.iter().all(|s| match s {
                 None => true,
                 Some(MediaSource::Region { file, .. }) => same_file(file, target),
-                Some(MediaSource::File(_)) => false,
+                Some(MediaSource::File(p)) => crate::sequence::is_image(p),
             });
         if in_place {
             for (slot, src) in data.videos_mut().zip(&sources) {
-                if let (Some(slot), Some(MediaSource::Region { offset, length, .. })) = (slot, src) {
-                    slot.path = None;
-                    slot.relative = None;
-                    slot.embedded = Some(Blob { offset: *offset, length: *length });
+                match (slot, src) {
+                    (Some(slot), Some(MediaSource::Region { offset, length, .. })) => {
+                        slot.path = None;
+                        slot.relative = None;
+                        slot.embedded = Some(Blob { offset: *offset, length: *length });
+                    }
+                    (Some(slot), Some(MediaSource::File(p))) => link(slot, p, &dir),
+                    _ => {}
                 }
             }
             if rewrite_header(target, &data)? {
@@ -575,9 +580,7 @@ fn save(
                     }
                     None => continue,
                 };
-                let abs = std::path::absolute(&path).unwrap_or(path);
-                slot.relative = relative_to(&abs, &dir).map(|r| r.to_string_lossy().replace('\\', "/"));
-                slot.path = Some(abs.to_string_lossy().into_owned());
+                link(slot, &path, &dir);
             }
             let tmp = tmp_path(target);
             let json = serde_json::to_vec_pretty(&data).map_err(|e| SaveError::Io(e.to_string()))?;
@@ -660,8 +663,23 @@ fn rewrite_header(target: &Path, data: &ProjectData) -> Result<bool, SaveError> 
     Ok(true)
 }
 
+/// Points `slot` at the file `path`, also relative to the project's folder `dir`.
+fn link(slot: &mut SlotData, path: &Path, dir: &Path) {
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    slot.embedded = None;
+    slot.relative = relative_to(&abs, dir).map(|r| r.to_string_lossy().replace('\\', "/"));
+    slot.path = Some(abs.to_string_lossy().into_owned());
+}
+
+/// Whether a source stays a file next to the project when the videos are embedded: image
+/// sequences are many files.
+fn stays_linked(s: &MediaSource) -> bool {
+    matches!(s, MediaSource::File(p) if crate::sequence::is_image(p))
+}
+
 fn write_container(target: &Path, mut data: ProjectData, sources: Vec<Option<MediaSource>>, progress: &Progress) -> Result<Saved, SaveError> {
-    let sizes: Vec<Option<u64>> = sources.iter().map(|s| s.as_ref().map(source_size)).collect();
+    let dir = target.parent().unwrap_or(Path::new(".")).to_path_buf();
+    let sizes: Vec<Option<u64>> = sources.iter().map(|s| s.as_ref().filter(|s| !stays_linked(s)).map(source_size)).collect();
     progress.total.store(sizes.iter().flatten().sum(), Ordering::Relaxed);
     let align = |v: u64| v.div_ceil(ALIGN) * ALIGN;
     // Room for the description to grow (more layers) without rewriting the videos.
@@ -670,7 +688,14 @@ fn write_container(target: &Path, mut data: ProjectData, sources: Vec<Option<Med
     let mut offset = align(PREFIX + cap);
     let mut new_sources: Vec<Option<MediaSource>> = vec![None; sources.len()];
     let mut blobs: Vec<Option<Blob>> = vec![None; sources.len()];
-    for (i, slot) in data.videos_mut().enumerate() {
+    for (i, mut slot) in data.videos_mut().enumerate() {
+        if let (Some(s), Some(Some(src @ MediaSource::File(p)))) = (slot.as_deref_mut(), sources.get(i)) {
+            if stays_linked(src) {
+                link(s, p, &dir);
+                new_sources[i] = Some(src.clone());
+                continue;
+            }
+        }
         let (Some(slot), Some(Some(size))) = (slot, sizes.get(i)) else { continue };
         slot.path = None;
         slot.relative = None;
@@ -825,6 +850,28 @@ mod tests {
         assert!(l.pool[1].is_none());
         assert_eq!(l.data.all_layers().count(), 1);
         assert_eq!(l.data.shown_label(0), Some("v2"));
+
+        // An image sequence is not embedded: it stays linked, also on in-place updates.
+        let frames = d.join("seq");
+        std::fs::create_dir_all(&frames).unwrap();
+        for k in 1..=3 {
+            std::fs::write(frames.join(format!("walk_{k:04}.png")), b"png").unwrap();
+        }
+        let first = frames.join("walk_0001.png");
+        let mixed = d.join("mixed.duo");
+        let srcs = vec![Some(MediaSource::File(video.clone())), Some(MediaSource::File(first.clone()))];
+        let two = ProjectData::new(ViewMode::SideBySide, 0.5, false, [Some(slot("clip.mp4")), Some(slot("walk_####.png"))], Vec::new());
+        let saved = run(&mut SaveJob::start(mixed.clone(), true, two, srcs, None));
+        let l = load(&mixed).unwrap();
+        assert!(matches!(l.sources[0], Some(MediaSource::Region { .. })));
+        assert_eq!(l.sources[1], Some(MediaSource::File(first.clone())));
+        assert_eq!(l.data.slots[1].as_ref().unwrap().relative.as_deref(), Some("seq/walk_0001.png"));
+        let mut changed = l.data.clone();
+        changed.opacity = 0.7;
+        let again = run(&mut SaveJob::start(mixed.clone(), true, changed, saved.sources.clone(), Some(mixed.clone())));
+        assert!(again.tmp.is_none(), "expected an in-place update");
+        let l = load(&mixed).unwrap();
+        assert_eq!((l.data.opacity, l.sources[1].clone()), (0.7, Some(MediaSource::File(first))));
 
         std::fs::write(d.join("junk.duo"), b"hello").unwrap();
         assert!(matches!(load(&d.join("junk.duo")), Err(LoadError::NotProject)));

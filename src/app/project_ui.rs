@@ -446,7 +446,7 @@ impl App {
                     Some(p) => p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
                     None => {
                         let base = self.slots.iter().find(|s| s.source.is_some()).map(|s| {
-                            Path::new(&s.name).file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+                            crate::sequence::stem(Path::new(&s.name)).unwrap_or_default()
                         });
                         format!("{}.{}", base.unwrap_or_else(|| "DuoPlayer".into()), project::EXTENSION)
                     }

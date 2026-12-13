@@ -18,7 +18,8 @@ const LATEST: &str = "2025-06-18";
 const INSTRUCTIONS: &str = "DuoPlayer is the video player a person uses to review animation renders: they play \
 videos (A and B side by side or overlaid, or one) and leave comments, drawings and text on frame ranges, then press \
 \"Send to agent\". Typical loop: wait_for_user; get_comments with status \"open\"; get_shot for each comment to see \
-what is meant; fix the animation and render a NEW file next to the old one named NAME_v2.mp4, NAME_v3.mp4... (in a \
+what is meant; fix the animation and render a NEW file next to the old one named NAME_v2.mp4, NAME_v3.mp4... (image \
+sequences work too: NAME_v2_0001.png... or a folder NAME_v2 of numbered frames, PNG/JPG/EXR; pass any frame; in a \
 review folder it is picked up as the next version and shown as B next to the one before it as A; elsewhere call \
 add_version); then set_comment_status \"fixed\" with a note on what you changed. The person checks and accepts or \
 reopens. Points are fractions of the frame: [0,0] top left, [1,1] bottom right.";
@@ -362,7 +363,7 @@ fn tools() -> Vec<Value> {
             "add_version",
             "Add a version",
             "Adds a new render as the next version of the video: shown as B next to the version before it as A; the comments stay on the version they were made on. Not needed for files named NAME_vN in a review folder.",
-            json!({ "video": { "type": "string", "description": "Absolute path of the new render" }, "item": item }),
+            json!({ "video": { "type": "string", "description": "Absolute path of the new render: a video, or any frame of an image sequence" }, "item": item }),
             &["video"],
             &rw,
         ),

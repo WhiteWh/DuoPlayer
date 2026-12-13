@@ -367,6 +367,7 @@ impl App {
         if !app.settings.no_update_check && (!scripted || std::env::var_os("DUO_FAKE_VERSION").is_some()) {
             app.updater.check(&cc.egui_ctx, true);
         }
+        crate::sequence::FPS_MILLI.store((app.settings.seq_fps() * 1000.0).round() as u32, std::sync::atomic::Ordering::Relaxed);
         app.layers.list_open = !app.settings.layers_collapsed;
         app.layers.list_height = app.settings.layer_list_height;
         app.project.saved = Some(app.snapshot());
@@ -378,7 +379,7 @@ impl App {
         } else if files.is_empty() && !app.settings.no_restore {
             app.restore_session(scripted, &ctx);
         } else {
-            for (i, path) in files.into_iter().take(2).enumerate() {
+            for (i, path) in crate::sequence::distinct(files).into_iter().take(2).enumerate() {
                 app.load(i, MediaSource::File(path), &ctx);
             }
         }
@@ -445,7 +446,12 @@ impl App {
     fn add_version_dialog(&mut self, ctx: &egui::Context) {
         let tr = self.tr();
         self.playing = false;
-        let picked = rfd::FileDialog::new().set_title(tr.add_version).add_filter(tr.video_filter, VIDEO_EXT).add_filter(tr.all_files, &["*"]).pick_file();
+        let picked = rfd::FileDialog::new()
+            .set_title(tr.add_version)
+            .add_filter(tr.video_filter, VIDEO_EXT)
+            .add_filter(tr.image_filter, crate::sequence::IMAGE_EXT)
+            .add_filter(tr.all_files, &["*"])
+            .pick_file();
         self.last_tick = None;
         if let Some(path) = picked {
             self.add_version(MediaSource::File(path), "", None, ctx);
@@ -469,6 +475,7 @@ impl App {
         let picked = rfd::FileDialog::new()
             .set_title(fill(tr.video_dialog, &[&SLOT_NAMES[idx]]))
             .add_filter(tr.video_filter, VIDEO_EXT)
+            .add_filter(tr.image_filter, crate::sequence::IMAGE_EXT)
             .add_filter(tr.all_files, &["*"])
             .pick_file();
         self.last_tick = None;
@@ -485,7 +492,8 @@ impl App {
             self.request(After::OpenFolder(d.clone()), ctx);
             return;
         }
-        let files: Vec<PathBuf> = dropped.into_iter().filter(|p| p.is_file()).collect();
+        // Frames of one sequence dropped together are one video.
+        let files: Vec<PathBuf> = crate::sequence::distinct(dropped.into_iter().filter(|p| p.is_file()).collect());
         if let Some(p) = files.iter().find(|p| is_project(p)) {
             self.request(After::Open(p.clone()), ctx);
             return;
@@ -1225,7 +1233,35 @@ impl App {
                 self.settings.no_restore = !self.settings.no_restore;
                 self.settings.save();
             }
+            ui.separator();
+            ui.label(RichText::new(tr.seq_fps_setting).font(semibold(13.0)).color(TEXT_DIM));
+            ui.add_space(2.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let now = self.settings.seq_fps();
+                for fps in [8.0, 12.0, 16.0, 24.0, 25.0, 30.0, 60.0] {
+                    if widgets::chip(ui, &format!("{fps}"), (now - fps).abs() < 1e-3).clicked() && (now - fps).abs() >= 1e-3 {
+                        self.settings.seq_fps = fps;
+                        self.settings.save();
+                        self.set_seq_fps(ui.ctx());
+                    }
+                }
+            });
         });
+    }
+
+    /// Applies the frame rate of image sequences: the ones open start over at it.
+    fn set_seq_fps(&mut self, ctx: &egui::Context) {
+        crate::sequence::FPS_MILLI.store((self.settings.seq_fps() * 1000.0).round() as u32, std::sync::atomic::Ordering::Relaxed);
+        for slot in &mut self.slots {
+            if let Some(source @ MediaSource::File(p)) = &slot.source {
+                if crate::sequence::is_image(p) {
+                    slot.video = Some(Video::open(source.clone(), ctx.clone()));
+                    slot.keep_trim = false;
+                }
+            }
+        }
+        self.set_t(self.t);
     }
 
     /// Play controls and the shared timeline. Returns the timeline's track.

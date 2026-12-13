@@ -30,9 +30,21 @@ pub struct Settings {
     pub no_autosave: bool,
     /// Start empty instead of with what was open last time.
     pub no_restore: bool,
+    /// Frames per second of image sequences (0: 24).
+    pub seq_fps: f64,
+}
+
+impl Settings {
+    pub fn seq_fps(&self) -> f64 {
+        if self.seq_fps > 0.0 { self.seq_fps } else { 24.0 }
+    }
 }
 
 fn file() -> Option<PathBuf> {
+    // Tests run with settings of their own.
+    if let Some(f) = std::env::var_os("DUO_SETTINGS_FILE") {
+        return Some(PathBuf::from(f));
+    }
     let base = std::env::var_os("APPDATA")?;
     Some(Path::new(&base).join("DuoPlayer").join("settings.json"))
 }

@@ -190,6 +190,8 @@ strings! {
     time_tip: "Drag, or click and type a time (min:sec.ms)", "Тяните мышью или кликните и введите время (мин:сек.мс)";
     video_dialog: "Video {}", "Видео {}";
     video_filter: "Video", "Видео";
+    image_filter: "Images and frame sequences", "Картинки и секвенции кадров";
+    seq_fps_setting: "Frame sequences, frames per second", "Секвенции кадров, кадров в секунду";
     all_files: "All files", "Все файлы";
 
     // Viewport

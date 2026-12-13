@@ -45,7 +45,7 @@ impl MediaSource {
     /// File name shown to the user.
     pub fn name(&self) -> String {
         match self {
-            Self::File(p) => p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned()),
+            Self::File(p) => crate::sequence::display_name(p),
             Self::Region { name, .. } => name.clone(),
         }
     }
@@ -120,7 +120,7 @@ impl BufferPool {
     /// Free buffers kept for reuse, in bytes. Steady decoding recycles one frame at a time.
     const KEEP_BYTES: usize = 64 << 20;
 
-    fn take(&self, len: usize) -> Vec<u8> {
+    pub(crate) fn take(&self, len: usize) -> Vec<u8> {
         let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(i) = free.iter().position(|b| b.capacity() >= len && b.capacity() <= len + len / 4) {
             let mut b = free.swap_remove(i);
@@ -151,13 +151,34 @@ pub struct Picture {
     pub y: Vec<u8>,
     pub uv: Vec<u8>,
     pub color: ColorSpace,
+    /// The chroma plane has a pair per pixel (4:4:4, from stills) rather than per 2×2 (4:2:0).
+    pub full_chroma: bool,
     pool: Arc<BufferPool>,
 }
 
 impl Picture {
     /// Size of the chroma plane in Cb/Cr pairs.
     pub fn chroma_size(&self) -> (usize, usize) {
-        (self.width.div_ceil(2), self.height.div_ceil(2))
+        if self.full_chroma { (self.width, self.height) } else { (self.width.div_ceil(2), self.height.div_ceil(2)) }
+    }
+
+    /// How many pixels share a chroma pair, each way: 1 or 2.
+    pub fn chroma_step(&self) -> usize {
+        if self.full_chroma { 1 } else { 2 }
+    }
+
+    /// A full-range BT.709 4:4:4 picture of 8-bit RGB, without losing colour detail.
+    pub(crate) fn from_rgb(width: usize, height: usize, rgb: &[u8], pool: &Arc<BufferPool>) -> Self {
+        let mut y = pool.take(width * height);
+        let mut uv = pool.take(width * height * 2);
+        for px in rgb.chunks_exact(3).take(width * height) {
+            let (r, g, b) = (px[0] as f32, px[1] as f32, px[2] as f32);
+            let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            y.push((l + 0.5) as u8);
+            uv.push(((b - l) / 1.8556 + 128.5).clamp(0.0, 255.0) as u8);
+            uv.push(((r - l) / 1.5748 + 128.5).clamp(0.0, 255.0) as u8);
+        }
+        Self { width, height, y, uv, color: ColorSpace { matrix: Matrix::Bt709, full_range: true }, full_chroma: true, pool: pool.clone() }
     }
 
     fn bytes(&self) -> usize {
@@ -507,11 +528,68 @@ struct Layout {
     color: ColorSpace,
 }
 
-pub(crate) struct Source {
+/// Where pictures come from: Media Foundation for videos, the files for image sequences.
+pub(crate) enum Source {
+    Mf(MfSource),
+    Images(crate::sequence::Images),
+}
+
+pub(crate) struct MfSource {
     reader: IMFSourceReader,
     native: IMFMediaType,
     layout: Layout,
     fps: f64,
+}
+
+impl Source {
+    pub(crate) unsafe fn open(source: &MediaSource) -> windows::core::Result<(Self, VideoInfo)> {
+        if let MediaSource::File(path) = source {
+            if crate::sequence::is_image(path) {
+                let (s, info) = crate::sequence::Images::open(path)?;
+                return Ok((Self::Images(s), info));
+            }
+        }
+        let (s, info) = unsafe { MfSource::open(source)? };
+        Ok((Self::Mf(s), info))
+    }
+
+    /// Whether seeking costs nothing (image sequences).
+    pub(crate) fn cheap_seek(&self) -> bool {
+        matches!(self, Self::Images(_))
+    }
+
+    /// The frame rate the source declares (0 if none).
+    pub(crate) fn fps(&self) -> f64 {
+        match self {
+            Self::Mf(s) => s.fps,
+            Self::Images(s) => s.fps(),
+        }
+    }
+
+    pub(crate) fn seek(&mut self, t: f64) -> windows::core::Result<()> {
+        match self {
+            Self::Mf(s) => s.seek(t),
+            Self::Images(s) => {
+                s.seek(t);
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn read(&mut self, frame_dur: f64) -> windows::core::Result<Read> {
+        match self {
+            Self::Mf(s) => s.read(frame_dur),
+            Self::Images(s) => Ok(s.read()),
+        }
+    }
+
+    pub(crate) fn convert(&self, sample: &Sample, pool: &Arc<BufferPool>) -> windows::core::Result<Picture> {
+        match (self, &sample.inner) {
+            (Self::Mf(s), Inner::Mf(m)) => s.convert(m, pool),
+            (Self::Images(s), Inner::Image(i)) => s.convert(*i, pool),
+            _ => Err(windows::core::Error::from(MF_E_INVALIDREQUEST)),
+        }
+    }
 }
 
 unsafe fn read_ratio(t: &IMFMediaType, key: &GUID) -> Option<(u32, u32)> {
@@ -604,7 +682,19 @@ unsafe fn limit_decoder_threads(reader: &IMFSourceReader) {
 pub(crate) struct Sample {
     pub pts: f64,
     pub dur: f64,
-    sample: IMFSample,
+    inner: Inner,
+}
+
+enum Inner {
+    Mf(IMFSample),
+    /// The frame of an image sequence, decoded on conversion.
+    Image(usize),
+}
+
+impl Sample {
+    pub(crate) fn image(pts: f64, dur: f64, index: usize) -> Self {
+        Self { pts, dur, inner: Inner::Image(index) }
+    }
 }
 
 pub(crate) enum Read {
@@ -614,8 +704,8 @@ pub(crate) enum Read {
     End,
 }
 
-impl Source {
-    pub(crate) unsafe fn open(source: &MediaSource) -> windows::core::Result<(Self, VideoInfo)> {
+impl MfSource {
+    unsafe fn open(source: &MediaSource) -> windows::core::Result<(Self, VideoInfo)> {
         unsafe {
             let mut attrs: Option<IMFAttributes> = None;
             MFCreateAttributes(&mut attrs, 2)?;
@@ -703,13 +793,13 @@ impl Source {
         }
     }
 
-    pub(crate) fn seek(&mut self, t: f64) -> windows::core::Result<()> {
+    fn seek(&mut self, t: f64) -> windows::core::Result<()> {
         let hns = (t.max(0.0) * HNS) as i64;
         unsafe { self.reader.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(hns)) }
     }
 
     /// Decodes the next sample. `frame_dur` is used when the sample carries no duration.
-    pub(crate) fn read(&mut self, frame_dur: f64) -> windows::core::Result<Read> {
+    fn read(&mut self, frame_dur: f64) -> windows::core::Result<Read> {
         let mut flags = 0u32;
         let mut ts = 0i64;
         let mut sample: Option<IMFSample> = None;
@@ -728,14 +818,14 @@ impl Source {
             .filter(|d| *d > 0)
             .map(|d| d as f64 / HNS)
             .unwrap_or(frame_dur);
-        Ok(Read::Frame(Sample { pts: ts as f64 / HNS, dur, sample }))
+        Ok(Read::Frame(Sample { pts: ts as f64 / HNS, dur, inner: Inner::Mf(sample) }))
     }
 
     /// Copies a decoded NV12 sample into a tightly packed picture.
-    pub(crate) fn convert(&self, s: &Sample, pool: &Arc<BufferPool>) -> windows::core::Result<Picture> {
+    fn convert(&self, sample: &IMFSample, pool: &Arc<BufferPool>) -> windows::core::Result<Picture> {
         unsafe {
             let l = &self.layout;
-            let buffer = s.sample.GetBufferByIndex(0)?;
+            let buffer = sample.GetBufferByIndex(0)?;
             let mut scan0: *mut u8 = std::ptr::null_mut();
             let mut pitch = 0i32;
             let mut len: Option<usize> = None;
@@ -783,7 +873,7 @@ impl Source {
                     let p = uv_base.add((l.crop_y / 2 + row) * pitch + l.crop_x);
                     uv.extend_from_slice(std::slice::from_raw_parts(p, cw * 2));
                 }
-                Ok(Picture { width: l.w, height: l.h, y, uv, color: l.color, pool: pool.clone() })
+                Ok(Picture { width: l.w, height: l.h, y, uv, color: l.color, full_chroma: false, pool: pool.clone() })
             })();
 
             match &locked_2d {
@@ -814,7 +904,7 @@ fn run(source: &MediaSource, shared: &Shared, ctx: &egui::Context) -> windows::c
         }
     }
     let Some(first) = first else { return Err(MF_E_INVALIDSTREAMNUMBER.into()) };
-    if src.fps <= 0.0 {
+    if src.fps() <= 0.0 {
         frame_dur = first.dur;
     }
     info.first_pts = first.pts;
@@ -861,7 +951,9 @@ fn run(source: &MediaSource, shared: &Shared, ctx: &egui::Context) -> windows::c
         };
 
         // Keep reading when the target is just ahead, seek otherwise.
-        let ahead = read_end.filter(|_| !eof).is_some_and(|e| need >= e - frame_dur * 0.5 && need < e + DECODE_THROUGH);
+        // A frame of a sequence is as quick to reach by seeking: never decode the ones between.
+        let through = if src.cheap_seek() { frame_dur * 0.5 } else { DECODE_THROUGH };
+        let ahead = read_end.filter(|_| !eof).is_some_and(|e| need >= e - frame_dur * 0.5 && need < e + through);
         if !ahead {
             dlog!("dec seek {need:.4} (reader at {read_end:?}, eof {eof})");
             if let Err(e) = src.seek(need) {
@@ -921,7 +1013,7 @@ fn run(source: &MediaSource, shared: &Shared, ctx: &egui::Context) -> windows::c
             }
         };
         errors = 0;
-        if src.fps <= 0.0 {
+        if src.fps() <= 0.0 {
             frame_dur = sample.dur;
         }
         // Nothing precedes the first frame after a seek to an earlier time: that is the

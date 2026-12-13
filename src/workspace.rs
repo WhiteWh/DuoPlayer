@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::decoder::MediaSource;
 use crate::project::{self, ProjectData, ViewMode};
+use crate::sequence;
 
 pub const FILE_NAME: &str = "duoplayer-review.json";
 const APP: &str = "DuoPlayer review";
@@ -109,12 +110,29 @@ fn is_project(p: &Path) -> bool {
     p.extension().is_some_and(|e| e.eq_ignore_ascii_case(project::EXTENSION))
 }
 
+/// What tells files apart: the path, or for a frame of an image sequence the sequence.
 fn key(p: &Path) -> String {
-    project::normalize(p).display().to_string().to_lowercase()
+    let p = project::normalize(p);
+    match sequence::group_key(&p) {
+        Some(k) => format!("seq|{}", k.to_lowercase()),
+        None => p.display().to_string().to_lowercase(),
+    }
 }
 
-/// The videos and projects under `dir`, a few folders deep, sorted.
+/// The videos, image sequences (by their first frame) and projects under `dir`, a few folders
+/// deep, sorted. Stills and single numbered pictures are left out: textures, references.
 fn list(dir: &Path) -> Vec<PathBuf> {
+    let mut out = list_files(dir);
+    let mut frames: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for p in out.iter().filter(|p| sequence::is_frame(p)) {
+        *frames.entry(key(p)).or_default() += 1;
+    }
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|p| !sequence::is_image(p) || (sequence::is_frame(p) && frames[&key(p)] >= 2 && seen.insert(key(p))));
+    out
+}
+
+fn list_files(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut stack = vec![(dir.to_path_buf(), 0)];
     while let Some((d, depth)) = stack.pop() {
@@ -125,10 +143,10 @@ fn list(dir: &Path) -> Vec<PathBuf> {
             let hidden = name.to_string_lossy().starts_with('.');
             match e.file_type() {
                 Ok(t) if t.is_dir() && depth + 1 < MAX_DEPTH && !hidden => stack.push((p, depth + 1)),
-                Ok(t) if t.is_file() && !hidden && (is_video(&p) || is_project(&p)) => out.push(p),
+                Ok(t) if t.is_file() && !hidden && (is_video(&p) || is_project(&p) || sequence::is_frame(&p)) => out.push(p),
                 _ => {}
             }
-            if out.len() >= MAX_FILES {
+            if out.len() >= MAX_FILES * 4 {
                 break;
             }
         }
@@ -157,9 +175,11 @@ fn natural(s: &str) -> String {
     out
 }
 
-/// The shot a video is of, for grouping its versions: its folder and name without "_v3".
+/// The shot a video is of, for grouping its versions: its folder and name without "_v3". The
+/// name of a sequence in a folder of its own (`walk_v2/0001.png`) is the folder's.
 fn shot_key(p: &Path) -> String {
-    let base = project::version_of(p).map(|(b, _)| b).or_else(|| p.file_stem().map(|s| s.to_string_lossy().into_owned())).unwrap_or_default();
+    let base = project::version_of(p).map(|(b, _)| b).or_else(|| sequence::stem(p)).unwrap_or_default();
+    let p = if sequence::by_folder(p) { p.parent().unwrap_or(p) } else { p };
     key(&p.with_file_name(base))
 }
 
@@ -223,7 +243,7 @@ impl Workspace {
             if known.contains(&key(&p)) || p.file_name().is_some_and(|n| n == FILE_NAME) {
                 continue;
             }
-            if is_video(&p) && project::version_of(&p).is_some() {
+            if (is_video(&p) || sequence::is_frame(&p)) && project::version_of(&p).is_some() {
                 if let Some(id) = self.shot_item(&p) {
                     if Some(id) == hold {
                         held.push((id, p));
@@ -242,7 +262,8 @@ impl Workspace {
             } else {
                 // Named after the shot, not the version ("walk", not "walk_v1").
                 let base = project::version_of(&p).map(|(b, _)| b);
-                let name = match base {
+                let rel = if sequence::by_folder(&p) { rel.parent().map_or(rel.clone(), Path::to_path_buf) } else { rel };
+                let name = match base.or_else(|| sequence::stem(&p).filter(|_| sequence::is_frame(&p))) {
                     Some(b) => rel.with_file_name(b).display().to_string(),
                     None => rel.with_extension("").display().to_string(),
                 }
@@ -288,7 +309,7 @@ impl Workspace {
             data.mode = ViewMode::SideBySide;
         }
         let name = name.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| {
-            let stem = |p: &PathBuf| p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            let stem = |p: &PathBuf| sequence::stem(p).unwrap_or_default();
             videos.iter().map(stem).collect::<Vec<_>>().join(" vs ")
         });
         self.items.push(Item { id, name, status: Status::New, project: None, data: Some(data), added_by: by.to_owned(), hidden: false });
