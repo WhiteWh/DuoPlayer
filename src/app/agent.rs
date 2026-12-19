@@ -181,6 +181,12 @@ impl App {
                     if let Some(f) = s.frame_no() {
                         o.insert("frame".into(), f.into());
                     }
+                    // Where this video is, in its own seconds: with beat sync A's time is not the timeline's.
+                    let (media, still) = self.slot_media(i, self.t);
+                    o.insert("time".into(), ((media * 1000.0).round() / 1000.0).into());
+                    if i == 0 && still && self.beat_sync().is_some() && self.t < self.total() {
+                        o.insert("waiting".into(), true.into());
+                    }
                 }
                 v
             })
