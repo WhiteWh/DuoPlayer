@@ -397,6 +397,16 @@ strings! {
     beat_not_on_b: "not found", "не найден";
     beat_hint: "Shift+, / Shift+.: previous / next beat · Shift+S: sync by beats · right click a beat: its state, its frames on B",
         "Shift+, / Shift+. — предыдущий / следующий бит · Shift+S — синхронизация по битам · правый клик по биту — состояние, кадры на B";
+    beats_checked: "{} of {} checked", "Проверено {} из {}";
+    beat_filter_pending: "Not checked", "Не проверены";
+    beat_filter_problems: "Problems", "Проблемы";
+    beat_filter_problems_tip: "Lost or broken", "Потерянные и сломанные";
+    beat_expected_short: "expected in {}", "ожидается в {}";
+    beat_comment_on: "Comment on {}", "Комментарий на {}";
+    beat_open_comment: "Comment: {}", "Комментарий: {}";
+    beat_edit_note: "Note…", "Заметка…";
+    beat_note_hint: "What the check found · Enter: done, Esc: cancel", "Что нашла проверка · Enter — готово, Esc — отмена";
+    beats_tab_tip: "The beats of this clip: what to look for and where", "Биты этого клипа: что искать и где";
 }
 
 #[cfg(test)]

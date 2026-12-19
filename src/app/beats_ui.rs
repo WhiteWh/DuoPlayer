@@ -25,6 +25,32 @@ pub struct BeatsState {
     pub active: Option<(String, f64)>,
     /// The beat a right click opened the menu for.
     menu: Option<usize>,
+    /// The left panel shows the beats instead of the clips.
+    pub tab: bool,
+    filter: Filter,
+    /// The beat whose note is being written, and the text so far.
+    note_edit: Option<(String, String)>,
+    /// The beat the panel last scrolled to.
+    shown: Option<String>,
+}
+
+/// Which beats the panel lists.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Filter {
+    #[default]
+    All,
+    Pending,
+    Problems,
+}
+
+impl Filter {
+    fn keeps(self, c: Check) -> bool {
+        match self {
+            Filter::All => true,
+            Filter::Pending => c == Check::Pending,
+            Filter::Problems => matches!(c, Check::Lost | Check::Broken),
+        }
+    }
 }
 
 pub fn check_color(c: Check) -> Color32 {
@@ -407,6 +433,7 @@ impl App {
     fn beat_menu(&mut self, ui: &mut Ui, i: usize) {
         let tr = self.tr();
         let b = self.beats.list[i].clone();
+        ui.set_max_width(260.0);
         ui.label(RichText::new(&b.id).strong());
         for c in Check::ALL {
             if widgets::menu_item(ui, None, check_name(tr, c), "", b.state == c).clicked() {
@@ -425,6 +452,279 @@ impl App {
                 self.beats.list[i].b = None;
             }
         }
+        ui.separator();
+        if widgets::menu_item(ui, None, tr.beat_edit_note, "", false).clicked() {
+            self.beats.note_edit = Some((b.id.clone(), b.note.clone()));
+            self.beats.tab = true;
+            self.library.panel = true;
+        }
+        for (slot, name) in [(0, "A"), (1, "B")] {
+            if self.slots[slot].ready() && widgets::menu_item(ui, Some(Icon::Pen), &fill(tr.beat_comment_on, &[&name]), "", false).clicked() {
+                self.comment_on_beat(i, slot);
+            }
+        }
+        let about: Vec<(u64, usize, String)> = self
+            .layers
+            .list
+            .iter()
+            .filter(|l| l.beat.eq_ignore_ascii_case(&b.id))
+            .map(|l| (l.id, l.slot, if l.name.is_empty() { format!("#{}", l.id) } else { l.name.clone() }))
+            .collect();
+        for (id, slot, name) in about {
+            let label = fill(tr.beat_open_comment, &[&format!("{} {name}", ["A", "B"][slot])]);
+            if widgets::menu_item(ui, None, &label, "", false).clicked() {
+                self.go_to_beat(i, Some(slot));
+                self.select_layer(id);
+            }
+        }
+    }
+
+    /// A new comment about beat `i` on its frames of video `slot`, ready to draw or type on.
+    fn comment_on_beat(&mut self, i: usize, slot: usize) {
+        let Some(r) = self.beat_range(i, slot) else { return };
+        let id = self.beats.list[i].id.clone();
+        self.go_to_beat(i, Some(slot));
+        self.add_comment_layer(slot, r[0], r[1], &id);
+        self.layers.open = true;
+    }
+
+    /// "1500–1949 · 0:50.0–1:05.0": frames and seconds of a range on video `slot`.
+    fn range_text(&self, slot: usize, r: [i64; 2]) -> String {
+        match self.slots[slot].info() {
+            Some(info) => format!(
+                "{}–{} · {}–{}",
+                r[0],
+                r[1],
+                short_time(info.frame_time(r[0]) - info.first_pts),
+                short_time(info.frame_time(r[1] + 1) - info.first_pts)
+            ),
+            None => format!("{}–{}", r[0], r[1]),
+        }
+    }
+
+    /// The tabs over the left panel when the clip has beats: its projects or clips, and its
+    /// beats.
+    pub(super) fn panel_tabs(&mut self, ui: &mut Ui) {
+        let tr = self.tr();
+        let n = self.beats.list.len();
+        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
+        let mut x = row.left() + 2.0;
+        for (beats, label, tip) in [(false, tr.projects.to_owned(), None), (true, format!("{} {n}", tr.beats), Some(tr.beats_tab_tip))] {
+            let on = self.beats.tab == beats;
+            let g = ui.painter().layout_no_wrap(label, if on { semibold(13.5) } else { regular(13.5) }, TEXT);
+            let r = Rect::from_min_size(pos2(x, row.top()), vec2(g.size().x + 16.0, row.height()));
+            let resp = ui.interact(r, Id::unique(("panel-tab", beats)), Sense::click());
+            let p = ui.painter();
+            let color = if on { TEXT } else if resp.hovered() { TEXT } else { TEXT_DIM };
+            p.galley_with_override_text_color(pos2(r.left() + 8.0, r.center().y - g.size().y / 2.0 - 2.0), g, color);
+            if on {
+                p.rect_filled(Rect::from_min_max(pos2(r.left() + 6.0, r.bottom() - 3.0), pos2(r.right() - 6.0, r.bottom() - 1.0)), 1.0, ACCENT);
+            }
+            let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+            let resp = match tip {
+                Some(t) => resp.on_hover_text(t),
+                None => resp,
+            };
+            if resp.clicked() {
+                self.beats.tab = beats;
+            }
+            x = r.right() + 2.0;
+        }
+        ui.painter().line_segment([pos2(row.left(), row.bottom()), pos2(row.right(), row.bottom())], Stroke::new(1.0, TRACK));
+        ui.add_space(8.0);
+    }
+
+    /// The beats of the clip as a list of tickets: what to look for, where it is on A and B,
+    /// what the check found. Click one to go to it; right click for its state, note, comments.
+    pub(super) fn beats_panel(&mut self, ui: &mut Ui) {
+        let tr = self.tr();
+        let total = self.beats.list.len();
+        let count = |f: Filter| self.beats.list.iter().filter(|b| f.keeps(b.state)).count();
+        let (pending, problems) = (count(Filter::Pending), count(Filter::Problems));
+        ui.label(RichText::new(fill(tr.beats_checked, &[&(total - pending), &total])).font(regular(12.5)).color(TEXT_DIM));
+        // What the checks found, as a bar: there, broken, lost, then not checked.
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 4.0), Sense::hover());
+        let p = ui.painter();
+        p.rect_filled(r, 2.0, TRACK);
+        let mut x = r.left();
+        for c in [Check::Ok, Check::Broken, Check::Lost] {
+            let n = self.beats.list.iter().filter(|b| b.state == c).count();
+            if n > 0 && total > 0 {
+                let w = r.width() * n as f32 / total as f32;
+                p.rect_filled(Rect::from_min_size(pos2(x, r.top()), vec2(w, r.height())), 0.0, check_color(c));
+                x += w;
+            }
+        }
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for (f, label, n, tip) in
+                [(Filter::All, tr.filter_all, total, None), (Filter::Pending, tr.beat_filter_pending, pending, None), (Filter::Problems, tr.beat_filter_problems, problems, Some(tr.beat_filter_problems_tip))]
+            {
+                let resp = widgets::chip(ui, &format!("{label} {n}"), self.beats.filter == f);
+                let resp = match tip {
+                    Some(t) => resp.on_hover_text(t),
+                    None => resp,
+                };
+                if resp.clicked() {
+                    self.beats.filter = f;
+                    self.beats.shown = None;
+                }
+            }
+        });
+        ui.add_space(6.0);
+
+        let current = self.current_beat();
+        let current_id = current.map(|i| self.beats.list[i].id.clone());
+        let scroll = current_id.is_some() && current_id != self.beats.shown;
+        if scroll {
+            self.beats.shown = current_id.clone();
+        }
+        let filter = self.beats.filter;
+        let rows: Vec<usize> = (0..total).filter(|&i| filter.keeps(self.beats.list[i].state)).collect();
+        let mut go = None;
+        egui::ScrollArea::vertical().id_salt("beats-panel").auto_shrink([false, false]).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            for &i in &rows {
+                let resp = self.beat_ticket(ui, i, Some(i) == current);
+                if scroll && Some(i) == current {
+                    resp.scroll_to_me(Some(Align::Center));
+                }
+                if resp.clicked() {
+                    go = Some(i);
+                }
+                if resp.secondary_clicked() {
+                    self.beats.menu = Some(i);
+                }
+                let menu = self.beats.menu;
+                resp.context_menu(|ui| match menu.filter(|&m| m == i && m < self.beats.list.len()) {
+                    Some(m) => self.beat_menu(ui, m),
+                    None => ui.close(),
+                });
+            }
+            if rows.is_empty() {
+                ui.add_space(12.0);
+                ui.label(RichText::new(tr.nothing_here).color(TEXT_FAINT));
+            }
+        });
+        if let Some(i) = go {
+            self.go_to_beat(i, None);
+            self.beats.shown = Some(self.beats.list[i].id.clone());
+        }
+    }
+
+    /// One beat in the panel: id, state, the anchor, where it is on A and B, the note; the
+    /// note being written, when it is this one.
+    fn beat_ticket(&mut self, ui: &mut Ui, i: usize, current: bool) -> egui::Response {
+        let tr = self.tr();
+        let b = self.beats.list[i].clone();
+        let width = ui.available_width();
+        let inner = width - 22.0;
+        let color = check_color(b.state);
+        let p = ui.painter().clone();
+        let wrapped = |text: String, font: egui::FontId, color: Color32, rows: usize| {
+            let mut job = egui::text::LayoutJob::simple(text, font, color, inner);
+            job.wrap.max_rows = rows;
+            job.wrap.overflow_character = Some('…');
+            p.layout_job(job)
+        };
+        let id_g = p.layout_no_wrap(b.id.clone(), semibold(13.5), TEXT);
+        let state_g = p.layout_no_wrap(check_name(tr, b.state).to_owned(), semibold(12.0), color);
+        let kind_g = (!b.kind.is_empty()).then(|| p.layout_no_wrap(b.kind.clone(), regular(12.0), TEXT_FAINT));
+        let anchor_g = (!b.text.is_empty()).then(|| wrapped(b.text.clone(), regular(12.5), TEXT_DIM, 2));
+        let a_line = b.a.map(|r| format!("A  {}", self.range_text(0, r)));
+        let b_line = match b.b {
+            Some(r) => format!("B  {}", self.range_text(1, r)),
+            None => match self.slots[1].info() {
+                Some(info) => {
+                    let e = beats::expected(&self.beats.list, i, 1, info.last_frame());
+                    format!("B  {} · {}", tr.beat_not_on_b, fill(tr.beat_expected_short, &[&self.range_text(1, e)]))
+                }
+                None => format!("B  {}", tr.beat_not_on_b),
+            },
+        };
+        let where_g = wrapped([a_line, Some(b_line)].into_iter().flatten().collect::<Vec<_>>().join("\n"), regular(12.0), TEXT_FAINT, 3);
+        let note = if b.note.is_empty() { None } else { Some(if b.author.is_empty() { b.note.clone() } else { format!("{}: {}", b.author, b.note) }) };
+        let note_g = note.map(|n| wrapped(n, regular(12.5), TEXT, 3));
+        let comments = self.layers.list.iter().filter(|l| l.beat.eq_ignore_ascii_case(&b.id)).count();
+        let comments_g = (comments > 0).then(|| p.layout_no_wrap(fill(tr.beat_comments, &[&comments]), regular(11.5), TEXT_FAINT));
+        let editing = self.beats.note_edit.as_ref().is_some_and(|(id, _)| *id == b.id);
+
+        let mut h = 8.0 + id_g.size().y + 2.0;
+        for g in [&anchor_g, &Some(where_g.clone()), &note_g, &comments_g].into_iter().flatten() {
+            h += g.size().y + 3.0;
+        }
+        let edit_h = if editing { 64.0 } else { 0.0 };
+        h += 6.0 + edit_h;
+        let (rect, resp) = ui.allocate_exact_size(vec2(width, h), Sense::click());
+        let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+        let p = ui.painter();
+        if current {
+            p.rect_filled(rect, 8.0, FIELD_ACTIVE);
+        } else if resp.hovered() {
+            p.rect_filled(rect, 8.0, FIELD_HOVER);
+        }
+        p.rect_filled(Rect::from_min_size(rect.min + vec2(4.0, 8.0), vec2(3.0, rect.height() - 16.0 - edit_h)), 1.5, color);
+        let x = rect.left() + 16.0;
+        let mut y = rect.top() + 8.0;
+        let line_h = id_g.size().y;
+        let id_w = id_g.size().x;
+        p.galley(pos2(x, y), id_g, TEXT);
+        if let Some(k) = kind_g {
+            let room = rect.right() - 8.0 - state_g.size().x - 8.0 - (x + id_w + 8.0);
+            if k.size().x <= room {
+                p.galley(pos2(x + id_w + 8.0, y + (line_h - k.size().y) / 2.0), k, TEXT_FAINT);
+            }
+        }
+        p.galley(pos2(rect.right() - 8.0 - state_g.size().x, y + (line_h - state_g.size().y) / 2.0), state_g, color);
+        y += line_h + 2.0;
+        for (g, c) in [(anchor_g, TEXT_DIM), (Some(where_g), TEXT_FAINT), (note_g, TEXT), (comments_g, TEXT_FAINT)] {
+            if let Some(g) = g {
+                let gh = g.size().y;
+                p.galley(pos2(x, y), g, c);
+                y += gh + 3.0;
+            }
+        }
+        if editing {
+            let r = Rect::from_min_size(pos2(x, y + 2.0), vec2(inner, edit_h - 8.0));
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(Layout::top_down(Align::Min)));
+            let (mut done, mut cancel) = (false, false);
+            if let Some((_, text)) = self.beats.note_edit.as_mut() {
+                if child.input(|inp| inp.key_pressed(egui::Key::Enter) && !inp.modifiers.shift) {
+                    child.input_mut(|inp| inp.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+                    done = true;
+                }
+                cancel = child.input(|inp| inp.key_pressed(egui::Key::Escape));
+                let edit = child.add(egui::TextEdit::multiline(text).hint_text(tr.beat_note_hint).desired_rows(2).desired_width(inner).font(regular(12.5)));
+                if !edit.has_focus() && !edit.lost_focus() {
+                    edit.request_focus();
+                }
+                if edit.lost_focus() && !done && !cancel {
+                    done = true;
+                }
+            }
+            if cancel {
+                self.beats.note_edit = None;
+            } else if done {
+                if let Some((id, text)) = self.beats.note_edit.take() {
+                    if let Some(k) = beats::find(&self.beats.list, &id) {
+                        self.beats.list[k].note = text.trim().to_owned();
+                        self.beats.list[k].author.clear();
+                    }
+                }
+            }
+        }
+        let mut tip = vec![format!("{}{} · {}", b.id, if b.kind.is_empty() { String::new() } else { format!(" · {}", b.kind) }, check_name(tr, b.state))];
+        if !b.text.is_empty() {
+            tip.push(b.text.clone());
+        }
+        if !b.note.is_empty() {
+            tip.push(b.note.clone());
+        }
+        resp.on_hover_ui(|ui| {
+            ui.set_max_width(420.0);
+            ui.label(tip.join("\n\n"));
+        })
     }
 
     /// "A 240–479 · B 1200–1500" (or where it should be on B).
@@ -486,6 +786,12 @@ impl App {
             p.galley(pos2(r.right() - fg.size().x, r.center().y - fg.size().y / 2.0), fg, TEXT_FAINT);
         }
     }
+}
+
+/// "1:05.0": minutes, seconds and tenths.
+fn short_time(t: f64) -> String {
+    let d = (t.max(0.0) * 10.0).round() as u64;
+    format!("{}:{:02}.{}", d / 600, (d / 10) % 60, d % 10)
 }
 
 /// A small pill: the state of a beat, filled with its colour when it is the one.

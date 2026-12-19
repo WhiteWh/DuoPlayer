@@ -904,6 +904,20 @@ impl App {
         let id = self.layers.next_id;
         self.layers.next_id += 1;
         self.layers.list.push(Layer::new(id, slot, frame, to));
+        self.select_layer(id);
+    }
+
+    /// A new comment on video `slot` over frames `from..=to`, about `beat` (or none), to draw on.
+    pub(super) fn add_comment_layer(&mut self, slot: usize, from: i64, to: i64, beat: &str) {
+        self.layers.checkpoint();
+        let id = self.layers.next_id;
+        self.layers.next_id += 1;
+        self.layers.list.push(Layer { beat: beat.to_owned(), ..Layer::new(id, slot, from, to) });
+        self.select_layer(id);
+    }
+
+    /// Makes a comment the one drawn on, and shows it in the list.
+    pub(super) fn select_layer(&mut self, id: u64) {
         self.layers.active = Some(id);
         self.layers.scroll_to = Some(id);
         self.layers.list_open = true;

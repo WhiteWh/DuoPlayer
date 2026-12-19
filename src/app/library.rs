@@ -496,6 +496,14 @@ impl App {
 
     pub(super) fn library_panel(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
+        // A clip with beats: tabs for its projects or clips and for its beats.
+        if !self.beats.list.is_empty() {
+            self.panel_tabs(ui);
+            if self.beats.tab {
+                self.beats_panel(ui);
+                return;
+            }
+        }
         if self.library.ws.is_some() {
             self.folder_view(ui, &ctx);
         } else {

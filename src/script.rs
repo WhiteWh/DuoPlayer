@@ -102,6 +102,14 @@ impl Script {
                     push(&mut t, btn(p, true));
                     push(&mut t, btn(p, false));
                 }
+                Some("rclick") => {
+                    let p = pos2(num(1), num(2));
+                    at = p;
+                    push(&mut t, moved(p));
+                    for pressed in [true, false] {
+                        push(&mut t, Step::Event(Event::PointerButton { pos: p, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE }));
+                    }
+                }
                 Some("drag") => {
                     let (a, b) = (pos2(num(1), num(2)), pos2(num(3), num(4)));
                     at = b;
