@@ -63,6 +63,9 @@ pub struct Layer {
     /// Answers to the comment, oldest first: what was done about it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub replies: Vec<Reply>,
+    /// The beat it is about (see `crate::beats`), if any.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub beat: String,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,7 +114,7 @@ fn yes() -> bool {
 
 impl Layer {
     pub fn new(id: u64, slot: usize, from: i64, to: i64) -> Self {
-        Self { id, slot, name: String::new(), from, to, visible: true, marks: Vec::new(), author: String::new(), state: State::Open, replies: Vec::new() }
+        Self { id, slot, name: String::new(), from, to, visible: true, marks: Vec::new(), author: String::new(), state: State::Open, replies: Vec::new(), beat: String::new() }
     }
 
     pub fn shown_at(&self, frame: i64) -> bool {

@@ -278,6 +278,15 @@ at once, `--item ID` one clip.\n",
             ),
             None => String::new(),
         };
+        let beats = if self.beats.list.is_empty() {
+            String::new()
+        } else {
+            "\nThis clip has beats: the events video A (the reference) shows, to be checked on B, a recording with timing of \
+its own. `duo beats --text` lists them with where each one is or should be on B; `duo shot --beat <id> --out f.png` \
+shows it on A and B side by side; `duo beat <id> --time M:SS-M:SS --state ok|lost|broken --note \"...\"` records what \
+you found (`--not-found` when it is not on B); `duo beats --report md --out <folder>/REPORT.md` writes the report.\n"
+                .to_owned()
+        };
         format!(
             "DuoPlayer is open on my computer with the animation I'm reviewing and my comments on it \
 (drawings and text notes, each tied to a range of frames of video A or B).\n\
@@ -294,7 +303,7 @@ it is shown as B next to the previous version as A, so I can compare them. Comme
 \n\
 Go through my open comments, fix the animation, add the new render as a version, mark what you fixed, \
 then wait for my next round.\n\
-(For an MCP client instead: `claude mcp add duoplayer -- \"{duo}\" mcp` gives the same as tools.)\n{folder}"
+(For an MCP client instead: `claude mcp add duoplayer -- \"{duo}\" mcp` gives the same as tools.)\n{folder}{beats}"
         )
     }
 }

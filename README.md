@@ -77,6 +77,8 @@ DuoPlayer checks for new versions at startup. When there is one, an **Update** b
 | PgUp / PgDn | previous / next clip of the folder |
 | Ctrl + Enter | mark the clip as reviewed and open the next one |
 | Ctrl + E | export video |
+| Shift + , / . | previous / next beat (when the clip has beats) |
+| Shift + S | beat sync on / off |
 
 Opening files:
 - Drop video files into the window (a frame of an image sequence counts as its video): one file goes to a free slot, two files fill A and B. When both slots are taken, a dropped video can replace A or B or come in **as a new version**.
@@ -112,6 +114,18 @@ A clip can hold any number of versions: renders of the same shot after each roun
 - **Compare any two**: the chip next to each video's name (`v2 ⌄`) lists the clip's versions, newest first, with their comment count; pick one for that slot. `[` and `]` step through consecutive pairs (v1/v2, v2/v3...).
 - **Comments stay on their version**: a comment made on v2 is drawn on v2 wherever it is shown, and is kept while v2 is not on screen.
 - **Status**: next to each comment in the layer list, an empty ring means it is open, a blue ring with a dot means the agent marked it fixed (hover to read its note), a green tick means you accepted it. Click the mark to accept a comment, or to open an accepted one again; accepting hides it. The right-click menu has the same. The clip list shows how many comments are still to fix.
+
+## Checking a recording against a reference: beats
+
+For QA of a game or an animation recorded again: video A is the reference, B a new recording with timing of its own (it runs faster or slower, skips things, the frame rate differs). The events A must show, in order, are its **beats**: an id, the frames on A, what to look for (the anchor) and a kind.
+
+- **Import** them from a JSON list of events (`duo beats import events.json`): an array, or `{"marks": [...]}`, each with `id`, `t_s: [from, to]` in seconds on A (or `frames`), `anchor` and `kind`. Seconds become frames by the file's own frame rate. Importing again updates the anchors and keeps what the checks found.
+- **The beat row** under the timeline shows the beats on A above and where they were found on B below, coloured by what the check found: there, lost, broken or not checked yet. A beat not found on B is outlined where it should be: between its neighbours. Click a beat to go to it, right-click it to set its state, or to say it starts or ends at the playhead on B. Shift + , / . step through the beats.
+- **Sync** (Shift + S): B plays and A follows it beat by beat, so each beat found on both starts at the same moment on both sides. Before the first linked beat A plays from its start and waits for B; after the last one it plays its tail.
+- **Comments** can be about a beat: on A what should be seen, on B what is wrong.
+- **A report** (`duo beats --report md --out run/REPORT.md`): what is lost or broken, each with a picture of A and B side by side, then every beat in a table.
+
+An agent does the checking through `duo` or MCP: it imports the events, looks for each beat on B (`duo shot --beat E5`), records where it is (`duo beat E5 --time 1:02-1:09 --state ok`) and writes the report.
 
 ## Working with an AI agent
 
@@ -152,7 +166,13 @@ Run `duo help` for the full list. Everything prints JSON.
 | `duo items [--text]` | the folder's clips: id, name, status (`new`, `seen`, `done`), comments, open comments, versions, videos |
 | `duo add A.mp4 [B.mp4] [--name N] [--open]` | adds a clip of one or two videos (A and B) to the folder |
 | `duo item ID [--status new\|seen\|done]` | opens that clip for the person, or sets its status |
-| `--item ID`, `--all` | `comments`, `shots`, `shot`, `comment`, `delete`, `fixed`, `reply`, `version` and `compare` work on another clip; `comments` and `shots` on all of them (`shots --all`: a subfolder per clip) |
+| `duo beats import FILE [--replace]` | puts a list of events on video A as beats (see [beats](#checking-a-recording-against-a-reference-beats)) |
+| `duo beats [--text]` | the beats: frames and seconds on A and B, where a beat not found on B should be, state, note, comments |
+| `duo beat ID --frames F-T \| --time M:SS-M:SS \| --not-found [--state ok\|lost\|broken\|pending] [--note "..."]` | where the beat is on B and what the check found |
+| `duo beats sync on\|off` | B plays and A follows it beat by beat |
+| `duo beats --report md --out DIR/REPORT.md` | a report of what is lost or broken, with a PNG of A and B for each, then every beat |
+| `--beat ID` | `seek`, `shot` (A and B side by side) and `comment` (on the beat's frames) about a beat |
+| `--item ID`, `--all` | `comments`, `shots`, `shot`, `comment`, `delete`, `fixed`, `reply`, `version`, `compare`, `beats` and `beat` work on another clip; `comments` and `shots` on all of them (`shots --all`: a subfolder per clip) |
 
 Coordinates are fractions of the video frame, `[0,0]` at the top left and `[1,1]` at the bottom right; comments also give them in pixels of the video (`points_px`). Frame numbers count from 0.
 
@@ -169,7 +189,7 @@ Coordinates are fractions of the video frame, `[0,0]` at the top left and `[1,1]
 - **Claude Desktop** and other clients that take MCP bundles: download `DuoPlayer.mcpb` from the [latest release](https://github.com/WhiteWh/DuoPlayer/releases/latest) and open it (in Claude Desktop: Settings → Extensions). It holds both `DuoPlayer.exe` and `duo.exe`.
 - **Any other MCP client**: run `duo.exe mcp` over stdio, e.g. `claude mcp add duoplayer -- "C:\path\to\duo.exe" mcp`.
 
-The tools: `status`, `get_comments` (with a `status` filter), `get_shot` (returns the frame as an image), `add_comment`, `set_comment_status`, `delete_comment`, `wait_for_user`, `list_items`, `open_item`, `set_item_status`, `add_item`, `add_version`, `compare_versions`, `open`, `reload`, `seek`. Replies are signed with the MCP client's name.
+The tools: `status`, `get_comments` (with a `status` filter), `get_shot` (returns the frame as an image), `add_comment`, `set_comment_status`, `delete_comment`, `wait_for_user`, `list_items`, `open_item`, `set_item_status`, `add_item`, `add_version`, `compare_versions`, `open`, `reload`, `seek`, and for beats `get_beats`, `import_beats`, `set_beat`, `beat_sync`. Replies are signed with the MCP client's name.
 
 ### Local API
 
@@ -179,7 +199,7 @@ The tools: `status`, `get_comments` (with a `status` filter), `get_shot` (return
 curl -H "Authorization: Bearer <token>" http://127.0.0.1:47651/v1/comments
 ```
 
-`GET /v1` lists the endpoints. Besides reading, it can add and delete comments, set a comment's status or reply (`POST /v1/comments/ID {"status": "fixed", "note": "..."}`), add a version (`POST /v1/versions {"video": "..."}`) and show two versions (`POST /v1/versions/show {"a": "v1", "b": "v3"}`). The API only answers on this computer and refuses requests coming from web pages. You can turn it off in Help (**Let AI agents connect**).
+`GET /v1` lists the endpoints. Besides reading, it can add and delete comments, set a comment's status or reply (`POST /v1/comments/ID {"status": "fixed", "note": "..."}`), add a version (`POST /v1/versions {"video": "..."}`) and show two versions (`POST /v1/versions/show {"a": "v1", "b": "v3"}`), and read, import and check beats (`GET` and `POST /v1/beats`, `POST /v1/beats/ID {"frames": [120, 180], "state": "ok"}`). The API only answers on this computer and refuses requests coming from web pages. You can turn it off in Help (**Let AI agents connect**).
 
 ## Blender and ComfyUI
 
@@ -219,6 +239,7 @@ Tests that need video files run when these environment variables are set:
 | `DUO_TEST_FILE` | decoder: frame accuracy and seeking |
 | `DUO_TEST_SCRUB_FILE` | decoder: backward scrubbing |
 | `DUO_TEST_OFFSET_FILE` | decoder: clips whose first frame starts after 0 |
+| `DUO_TEST_END_FILE` | decoder: seeking to the last frames |
 | `DUO_TEST_EXPORT_A`, `DUO_TEST_EXPORT_B` | export |
 | `DUO_TEST_AUDIO_FILE` | sound: keeping in step with the picture (a video with sound) |
 
@@ -251,7 +272,7 @@ A `.duo` file is one of two things:
 
   When only the description changes, saving rewrites the header in place.
 
-The JSON holds `slots` (videos A and B with trim and speed), `layers` (the comments on them: frame range, shapes, text, `author`, and `state` — `fixed` or `accepted`, absent when open — and `replies`), the view (`mode`, `opacity`, `blend`: `wipe` or `difference` when not plain opacity, `wipe`), and, when the clip has versions, `versions` (each with an `id`, a `label`, and for a version not on screen its `video` and `layers`) with `shown`: the ids of the versions in A and B. Versions not on screen are kept aside, so an older DuoPlayer still opens the file with the two versions on screen.
+The JSON holds `slots` (videos A and B with trim and speed), `layers` (the comments on them: frame range, shapes, text, `author`, and `state` — `fixed` or `accepted`, absent when open — and `replies`, and `beat` for a comment about a beat), the view (`mode`, `opacity`, `blend`: `wipe` or `difference` when not plain opacity, `wipe`), and, when the clip has versions, `versions` (each with an `id`, a `label`, and for a version not on screen its `video` and `layers`) with `shown`: the ids of the versions in A and B. Versions not on screen are kept aside, so an older DuoPlayer still opens the file with the two versions on screen. A clip with beats has `beats` (each with `id`, `text`, `kind`, `a` and `b`: frames `[from, to]` on A and on B, `state` — `ok`, `lost` or `broken`, absent when not checked — `note` and `author`) and `beat_sync`.
 
 A review folder's `duoplayer-review.json` lists its clips: `{"app": "DuoPlayer review", "version": 1, "current": ID, "items": [...]}`. Each item has an `id`, a `name`, a `status` (`new`, `seen` or `done`), and either `project` (a `.duo` file, relative to the folder) or `data`: the same JSON as a linked project, with the videos, trims, view and layers.
 

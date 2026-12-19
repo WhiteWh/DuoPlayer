@@ -819,6 +819,7 @@ mod tests {
             author: String::new(),
             state: Default::default(),
             replies: Vec::new(),
+            beat: String::new(),
         }];
         let fps = fps_fraction(ia.info.fps);
         let out = dir.join("duo-export-a.mp4");

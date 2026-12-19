@@ -54,9 +54,33 @@ REVIEW FOLDERS (a folder of clips the person goes through and comments one by on
                                  adds a clip of one or two videos (A, B: e.g. before / after)
   item ID [--status new|seen|done]
                                  shows that clip to the person, or sets its status
-  --item ID                      comments, shots, shot, comment, delete, fixed, reply, version
-                                 work on that clip instead of the one on screen; comments and
+  --item ID                      comments, shots, shot, comment, delete, fixed, reply, version,
+                                 beats, beat work on that clip instead of the one on screen; comments and
                                  shots take --all for every clip (shots: a subfolder per clip)
+
+BEATS (QA: the events of a reference video A, checked on a new recording B with timing
+of its own; one clip per recording: duo add REFERENCE.mp4 RUN.mp4)
+  beats import FILE.json [--replace] [--item N]
+                                 imports beats onto A: an array, or {"marks" | "beats": [...]};
+                                 each has an id, t_s: [from, to] seconds (or frames: [from, to])
+                                 on A, anchor (or text), kind. Seconds become frames by the
+                                 file's own frame rate. Again: anchors and frames on A change,
+                                 what the checks found stays (--replace: start over)
+  beats [--text] [--item N]      the beats: frames and seconds on A and B, b_expected (where one
+                                 not found on B should be: between its neighbours), state, note,
+                                 comments about it
+  beat ID [--frames FROM-TO | --time FROM-TO | --not-found] [--state ok|lost|broken|pending]
+          [--note TEXT] [--author NAME] [--item N]
+                                 where the beat is on B (give some slack; --time in seconds or
+                                 M:SS) and what the check found
+  beats sync on|off              B plays, A follows it beat by beat: each beat found on both
+                                 starts together on both sides (no argument: the other way)
+  beats --report md [--out FILE.md] [--height H] [--item N]
+                                 a report: what is lost or broken (with a PNG of A | B for each
+                                 into img/ next to FILE.md), then every beat. No --out: printed
+  seek --beat ID [--video A|B]   goes to a beat; shot --beat ID [--video A|B] [--end]: its frame
+                                 on A and B side by side; comment --beat ID: a comment about it
+                                 (without --frames it lies on the beat's frames on that video)
 
 WAIT FOR THE USER
   wait --sent [--timeout S]      until the user presses "Send to agent" in DuoPlayer
@@ -337,9 +361,30 @@ fn print(v: &Value) {
     println!("{}", serde_json::to_string_pretty(v).unwrap());
 }
 
+fn enc(s: &str) -> String {
+    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
 fn query(pairs: &[(&str, String)]) -> String {
-    let enc = |s: &str| s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect::<String>();
     pairs.iter().map(|(k, v)| format!("{k}={}", enc(v))).collect::<Vec<_>>().join("&")
+}
+
+/// Seconds, or M:SS(.s), or H:MM:SS.
+fn seconds(s: &str) -> Option<f64> {
+    s.trim().split(':').try_fold(0.0, |acc, part| Some(acc * 60.0 + part.trim().parse::<f64>().ok()?))
+}
+
+/// M:SS.s
+fn clock_text(t: f64) -> String {
+    let t = t.max(0.0);
+    let m = (t / 60.0).floor();
+    format!("{}:{:04.1}", m as i64, t - m * 60.0)
+}
+
+/// A JSON file, with or without a byte order mark.
+fn read_json(file: &str) -> Value {
+    let text = std::fs::read_to_string(file).unwrap_or_else(|e| fail(1, format!("{file}: {e}")));
+    serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap_or_else(|e| fail(1, format!("{file}: {e}")))
 }
 
 fn main() {
@@ -466,6 +511,12 @@ fn main() {
                     q.push(("at", "end".into()));
                 }
             }
+            if let Some(id) = args.opt("--beat") {
+                q.push(("beat", id));
+                if args.flag("--end") {
+                    q.push(("at", "end".into()));
+                }
+            }
             for k in ["video", "frame", "layers", "height"] {
                 if let Some(v) = args.opt(&format!("--{k}")) {
                     q.push((k, v));
@@ -519,7 +570,7 @@ fn main() {
             if let Some(f) = args.num::<i64>("--frame") {
                 body["frame"] = f.into();
             }
-            for k in ["text", "color", "name", "author"] {
+            for k in ["text", "color", "name", "author", "beat"] {
                 if let Some(v) = args.opt(&format!("--{k}")) {
                     body[k] = v.replace("\\n", "\n").into();
                 }
@@ -618,6 +669,9 @@ fn main() {
             if let Some(v) = args.opt("--video") {
                 body["video"] = v.into();
             }
+            if let Some(b) = args.opt("--beat") {
+                body["beat"] = b.into();
+            }
             if let Some(f) = args.num::<i64>("--frame") {
                 body["frame"] = f.into();
             }
@@ -626,6 +680,34 @@ fn main() {
             }
             args.done();
             print(&conn.json("POST", "/v1/seek", Some(&body)));
+        }
+        "beats" => beats_cmd(&conn, &mut args),
+        "beat" => {
+            let mut body = json!({});
+            if let Some(i) = args.num::<u64>("--item") {
+                body["item"] = i.into();
+            }
+            if let Some(f) = args.opt("--frames") {
+                let (a, b) = f.split_once(['-', ':', '–']).unwrap_or((&f, &f));
+                let p = |s: &str| s.trim().parse::<i64>().unwrap_or_else(|_| fail(1, format!("--frames: {f}: use FROM-TO")));
+                body["frames"] = json!([p(a), p(b)]);
+            }
+            if let Some(t) = args.opt("--time") {
+                let (a, b) = t.split_once(['-', '–']).unwrap_or((&t, &t));
+                let p = |s: &str| seconds(s).unwrap_or_else(|| fail(1, format!("--time: {t}: use FROM-TO in seconds or M:SS")));
+                body["time"] = json!([p(a), p(b)]);
+            }
+            if args.flag("--not-found") || args.flag("--unlink") {
+                body["frames"] = Value::Null;
+            }
+            for k in ["state", "note", "author"] {
+                if let Some(v) = args.opt(&format!("--{k}")) {
+                    body[k] = v.replace("\\n", "\n").into();
+                }
+            }
+            let rest = args.rest();
+            let [id] = rest.as_slice() else { fail(1, "duo beat ID [--frames FROM-TO | --time FROM-TO | --not-found] [--state ok|lost|broken|pending] [--note TEXT] [--item N]") };
+            print(&conn.json("POST", &format!("/v1/beats/{}", enc(id)), Some(&body)));
         }
         "api" => {
             let rest = args.rest();
@@ -799,5 +881,180 @@ fn print_text(v: &Value) {
         for r in c["replies"].as_array().into_iter().flatten() {
             println!("    > {}: {}", r["author"].as_str().unwrap_or("?"), r["text"].as_str().unwrap_or(""));
         }
+    }
+}
+
+fn beats_cmd(conn: &Conn, args: &mut Args) {
+    match args.0.first().map(String::as_str) {
+        Some("import") => {
+            args.0.remove(0);
+            let replace = args.flag("--replace");
+            let item = args.num::<u64>("--item");
+            let rest = args.rest();
+            let [file] = rest.as_slice() else { fail(1, "duo beats import FILE.json [--replace] [--item N]") };
+            let mut body = json!({ "events": read_json(file), "replace": replace });
+            if let Some(i) = item {
+                body["item"] = i.into();
+            }
+            print(&conn.json("POST", "/v1/beats", Some(&body)));
+        }
+        Some("sync") => {
+            args.0.remove(0);
+            let rest = args.rest();
+            let body = match rest.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+                [] => json!({}),
+                ["on"] => json!({ "on": true }),
+                ["off"] => json!({ "on": false }),
+                _ => fail(1, "duo beats sync [on|off]"),
+            };
+            print(&conn.json("POST", "/v1/beats/sync", Some(&body)));
+        }
+        _ => {
+            let text = args.flag("--text");
+            let report = args.opt("--report");
+            let out = args.opt("--out");
+            let height = args.opt("--height");
+            let item = args.opt("--item");
+            args.done();
+            let path = match &item {
+                Some(i) => format!("/v1/beats?{}", query(&[("item", i.clone())])),
+                None => "/v1/beats".into(),
+            };
+            let v = conn.json("GET", &path, None);
+            match report.as_deref() {
+                Some("md") => beats_report(conn, &v, item, out, height),
+                Some(other) => fail(1, format!("--report {other}: only md")),
+                None if text => print_beats(&v),
+                None => print(&v),
+            }
+        }
+    }
+}
+
+/// "frames 240–479 (0:08.0–0:16.0)"
+fn range_text(frames: &Value, time: &Value) -> String {
+    let f = |i: usize| frames[i].as_i64().map_or("?".into(), |x| x.to_string());
+    let t = match (time[0].as_f64(), time[1].as_f64()) {
+        (Some(a), Some(b)) => format!(" ({}–{})", clock_text(a), clock_text(b)),
+        _ => String::new(),
+    };
+    format!("frames {}–{}{t}", f(0), f(1))
+}
+
+fn b_text(b: &Value) -> String {
+    if b["b"].is_array() {
+        range_text(&b["b"], &b["b_time"])
+    } else if b["b_expected"].is_array() {
+        format!("not found; expected in {}", range_text(&b["b_expected"], &b["b_expected_time"]))
+    } else {
+        "not found".into()
+    }
+}
+
+fn print_beats(v: &Value) {
+    let c = &v["counts"];
+    let name = v["item"]["name"].as_str().map(|n| format!(" of {n}")).unwrap_or_default();
+    println!(
+        "Beats{name}: {} - {} there, {} lost, {} broken, {} not checked. Sync {}.",
+        c["total"], c["ok"], c["lost"], c["broken"], c["pending"], if v["sync"] == true { "on" } else { "off" }
+    );
+    for b in v["beats"].as_array().into_iter().flatten() {
+        println!("{} [{}] A {} | B {}", b["id"].as_str().unwrap_or("?"), b["state"].as_str().unwrap_or("?"), range_text(&b["a"], &b["a_time"]), b_text(b));
+        if let Some(t) = b["text"].as_str().filter(|t| !t.is_empty()) {
+            println!("    {t}");
+        }
+        if let Some(n) = b["note"].as_str() {
+            println!("    > {}: {n}", b["by"].as_str().unwrap_or("?"));
+        }
+    }
+}
+
+/// The beats as Markdown: what is lost or broken, with pictures when written to a file, then
+/// every beat.
+fn beats_report(conn: &Conn, v: &Value, item: Option<String>, out: Option<String>, height: Option<String>) {
+    use std::fmt::Write as _;
+    let comments = conn.json("GET", &comments_path(&item), None);
+    let comment = |id: u64| comments["comments"].as_array().into_iter().flatten().find(|c| c["id"].as_u64() == Some(id)).cloned();
+    let file = out.map(|f| std::path::absolute(&f).unwrap_or_else(|_| PathBuf::from(f)));
+    let cell = |s: &str| s.replace('|', "\\|").replace('\n', " ");
+    let mut md = String::new();
+    let name = v["item"]["name"].as_str().map(|n| format!(": {n}")).unwrap_or_default();
+    let _ = writeln!(md, "# Beats{name}\n");
+    let video = |i: usize| v["videos"][i]["name"].as_str().unwrap_or("-").to_owned();
+    let _ = writeln!(md, "A (reference): {} · B: {}\n", video(0), video(1));
+    let c = &v["counts"];
+    let _ = writeln!(md, "**{} there · {} lost · {} broken · {} not checked**, of {}\n", c["ok"], c["lost"], c["broken"], c["pending"], c["total"]);
+    let beats: Vec<&Value> = v["beats"].as_array().into_iter().flatten().collect();
+    let problems: Vec<&&Value> = beats.iter().filter(|b| matches!(b["state"].as_str(), Some("lost") | Some("broken"))).collect();
+    if !problems.is_empty() {
+        let _ = writeln!(md, "## Lost and broken\n");
+    }
+    for b in problems {
+        let id = b["id"].as_str().unwrap_or("?");
+        let kind = b["kind"].as_str().filter(|k| !k.is_empty()).map(|k| format!(" · {k}")).unwrap_or_default();
+        let _ = writeln!(md, "### {id} — {}{kind}\n", b["state"].as_str().unwrap_or("?"));
+        if let Some(t) = b["text"].as_str().filter(|t| !t.is_empty()) {
+            let _ = writeln!(md, "Anchor: {t}\n");
+        }
+        let _ = writeln!(md, "- A: {}", range_text(&b["a"], &b["a_time"]));
+        let _ = writeln!(md, "- B: {}", b_text(b));
+        if let Some(n) = b["note"].as_str() {
+            let _ = writeln!(md, "- Note ({}): {n}", b["by"].as_str().unwrap_or("?"));
+        }
+        for cid in b["comments"].as_array().into_iter().flatten().filter_map(Value::as_u64) {
+            let Some(cm) = comment(cid) else { continue };
+            let text = cm["text"].as_str().filter(|t| !t.is_empty()).unwrap_or(cm["name"].as_str().unwrap_or(""));
+            let _ = writeln!(
+                md,
+                "- Comment #{cid} on {}, frames {}–{} ({}, by {}): {}",
+                cm["video"].as_str().unwrap_or("?"),
+                cm["frames"][0],
+                cm["frames"][1],
+                cm["status"].as_str().unwrap_or("open"),
+                cm["author"].as_str().unwrap_or("user"),
+                text.replace('\n', " ")
+            );
+        }
+        if let Some(dir) = file.as_ref().and_then(|f| f.parent()) {
+            let safe: String = id.chars().map(|c| if c.is_alphanumeric() || "-_".contains(c) { c } else { '_' }).collect();
+            let rel = format!("img/beat-{safe}.png");
+            let mut q = vec![("beat", id.to_owned()), ("height", height.clone().unwrap_or_else(|| "540".into()))];
+            if let Some(i) = &item {
+                q.push(("item", i.clone()));
+            }
+            match conn.try_png(&format!("/v1/shot?{}", query(&q))) {
+                Ok(png) => {
+                    let path = dir.join(&rel);
+                    let _ = std::fs::create_dir_all(path.parent().unwrap());
+                    std::fs::write(&path, png).unwrap_or_else(|e| fail(1, format!("{}: {e}", path.display())));
+                    let _ = writeln!(md, "\n![{id}: A | B]({rel})");
+                }
+                Err(e) => {
+                    let _ = writeln!(md, "\n(no picture: {e})");
+                }
+            }
+        }
+        let _ = writeln!(md);
+    }
+    let _ = writeln!(md, "## All beats\n");
+    let _ = writeln!(md, "| Beat | State | A | B | Anchor |");
+    let _ = writeln!(md, "|---|---|---|---|---|");
+    for b in &beats {
+        let frames = |k: &str| match (b[k][0].as_i64(), b[k][1].as_i64()) {
+            (Some(x), Some(y)) => format!("{x}–{y}"),
+            _ => "—".into(),
+        };
+        let bcol = if b["b"].is_array() { frames("b") } else { "not found".into() };
+        let _ = writeln!(md, "| {} | {} | {} | {} | {} |", b["id"].as_str().unwrap_or("?"), b["state"].as_str().unwrap_or("?"), frames("a"), bcol, cell(b["text"].as_str().unwrap_or("")));
+    }
+    match file {
+        Some(f) => {
+            if let Some(d) = f.parent() {
+                let _ = std::fs::create_dir_all(d);
+            }
+            std::fs::write(&f, &md).unwrap_or_else(|e| fail(1, format!("{}: {e}", f.display())));
+            print(&json!({ "ok": true, "file": f.display().to_string(), "counts": v["counts"] }));
+        }
+        None => print!("{md}"),
     }
 }

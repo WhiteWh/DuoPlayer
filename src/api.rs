@@ -25,6 +25,7 @@ use eframe::egui;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::beats::{self, Beat, Check};
 use crate::decoder::{MediaSource, VideoInfo};
 use crate::export::{Input, Overlay};
 use crate::layers::{Layer, State, Tool};
@@ -84,6 +85,8 @@ pub struct NewComment {
     /// Shapes.
     #[serde(default)]
     pub marks: Vec<NewMark>,
+    /// The beat it is about; without frames it is put on the beat's frames on that video.
+    pub beat: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -117,6 +120,23 @@ pub enum Command {
     AddVersion { item: Option<u64>, video: PathBuf, author: String, reply: Sender<Result<String, String>> },
     /// Show two versions (labels or ids) as A and B.
     ShowVersions { item: Option<u64>, a: Option<String>, b: Option<String>, reply: Sender<Result<(), String>> },
+    /// Put beats (their frames on A known) into a clip; replies with what changed.
+    ImportBeats { item: Option<u64>, beats: Vec<Beat>, replace: bool, reply: Sender<Result<Value, String>> },
+    /// Change a beat: its frames on A or B (`Some(None)`: not found on B), what the check found.
+    SetBeat {
+        item: Option<u64>,
+        id: String,
+        a: Option<[i64; 2]>,
+        b: Option<Option<[i64; 2]>>,
+        state: Option<Check>,
+        note: Option<String>,
+        author: String,
+        reply: Sender<Result<Beat, String>>,
+    },
+    /// Show a beat (on `video`, or as the app picks).
+    SeekBeat { id: String, video: Option<usize>, reply: Sender<Result<(), String>> },
+    /// Sync by beats on, off, or the other way (None); replies with the new state.
+    BeatSync(Option<bool>, Sender<bool>),
 }
 
 /// A clip of the review folder, as the API sees it.
@@ -154,6 +174,8 @@ pub struct Shared {
     pub folder: Option<SharedFolder>,
     /// Name of a comment that has none ("Comment {}"), in the user's language.
     pub layer_n: &'static str,
+    /// The beats of what is on screen.
+    pub beats: Vec<Beat>,
 }
 
 pub fn round(v: f32) -> f64 {
@@ -222,10 +244,102 @@ pub fn layer_json(l: &Layer, index: usize, info: Option<&VideoInfo>, layer_n: &s
     if !replies.is_empty() {
         v["replies"] = replies.into();
     }
+    if !l.beat.is_empty() {
+        v["beat"] = l.beat.clone().into();
+    }
     if let Some(info) = info {
         v["time"] = json!([round(info.frame_time(l.from) as f32), round(info.frame_time(l.to) as f32)]);
     }
     v
+}
+
+/// Seconds of a range of frames: from the start of the first to the end of the last.
+fn range_time(info: &VideoInfo, r: [i64; 2]) -> Value {
+    json!([round(info.frame_time(r[0]) as f32), round(info.frame_time(r[1] + 1) as f32)])
+}
+
+/// The beats of a clip as agents read them: frames and seconds on A and B, where a beat not
+/// found on B should be there (`b_expected`), the check, and the comments about it.
+pub fn beats_json(list: &[Beat], infos: [Option<&VideoInfo>; 2], layers: &[&Layer]) -> Vec<Value> {
+    list.iter()
+        .enumerate()
+        .map(|(i, b)| {
+            let mut v = json!({ "id": b.id, "kind": b.kind, "text": b.text, "state": b.state.name(), "a": b.a, "b": b.b });
+            for (slot, key) in [(0, "a_time"), (1, "b_time")] {
+                if let (Some(r), Some(info)) = (b.on(slot), infos[slot]) {
+                    v[key] = range_time(info, r);
+                }
+            }
+            if b.b.is_none() {
+                if let Some(info) = infos[1] {
+                    let e = beats::expected(list, i, 1, info.last_frame());
+                    v["b_expected"] = json!(e);
+                    v["b_expected_time"] = range_time(info, e);
+                }
+            }
+            if !b.note.is_empty() {
+                v["note"] = b.note.clone().into();
+            }
+            if !b.state.is_pending() || !b.note.is_empty() {
+                v["by"] = if b.author.is_empty() { "user" } else { b.author.as_str() }.into();
+            }
+            let ids: Vec<u64> = layers.iter().filter(|l| l.beat.eq_ignore_ascii_case(&b.id)).map(|l| l.id).collect();
+            if !ids.is_empty() {
+                v["comments"] = ids.into();
+            }
+            v
+        })
+        .collect()
+}
+
+/// How many beats there are, and what their checks found.
+pub fn beat_counts(list: &[Beat]) -> Value {
+    let n = |c: Check| list.iter().filter(|b| b.state == c).count();
+    json!({ "total": list.len(), "ok": n(Check::Ok), "lost": n(Check::Lost), "broken": n(Check::Broken), "pending": n(Check::Pending) })
+}
+
+/// Images of the same height side by side, a dark gap between them.
+fn side_by_side(images: Vec<(usize, usize, Vec<u8>)>) -> (usize, usize, Vec<u8>) {
+    const GAP: usize = 8;
+    if images.len() == 1 {
+        return images.into_iter().next().unwrap();
+    }
+    let h = images.iter().map(|i| i.1).max().unwrap_or(0);
+    let w = images.iter().map(|i| i.0).sum::<usize>() + GAP * (images.len() - 1);
+    let mut out = vec![0x12u8; w * h * 3];
+    let mut x0 = 0;
+    for (iw, ih, rgb) in &images {
+        for y in 0..*ih {
+            out[(y * w + x0) * 3..(y * w + x0 + iw) * 3].copy_from_slice(&rgb[y * iw * 3..(y + 1) * iw * 3]);
+        }
+        x0 += iw + GAP;
+    }
+    (w, h, out)
+}
+
+/// What a request about a clip works on: the one on screen, or one of the review folder.
+struct Clip {
+    head: Value,
+    names: [Value; 2],
+    frames: [i64; 2],
+    inputs: [Option<Input>; 2],
+    beats: Vec<Beat>,
+    layers: Vec<Layer>,
+    sync: bool,
+}
+
+impl Clip {
+    fn infos(&self) -> [Option<&VideoInfo>; 2] {
+        [self.inputs[0].as_ref().map(|i| &i.info), self.inputs[1].as_ref().map(|i| &i.info)]
+    }
+
+    /// The beat `id` and its frames on video `slot` (where it should be, when not found there).
+    fn beat_range(&self, id: &str, slot: usize) -> Result<(usize, Option<[i64; 2]>), Response> {
+        let i = beats::find(&self.beats, id).ok_or_else(|| Response::error(404, format!("no beat {id:?}: see GET /v1/beats")))?;
+        let info = self.inputs[slot].as_ref().map(|x| &x.info);
+        let r = self.beats[i].on(slot).or_else(|| info.map(|info| beats::expected(&self.beats, i, slot, info.last_frame())));
+        Ok((i, r))
+    }
 }
 
 /// The comments of a project as agents read them: those of the videos on screen (`infos`:
@@ -549,10 +663,126 @@ impl Server {
                 let mut v = s.state.clone();
                 if let Some(o) = v.as_object_mut() {
                     o.remove("comments");
+                    if !s.beats.is_empty() {
+                        o.insert("beats".into(), beat_counts(&s.beats));
+                    }
                     o.insert("revision".into(), s.revision.into());
                     o.insert("handoff".into(), s.handoff.into());
                 }
                 Response::json(200, &v)
+            }
+            ("GET", "/v1/beats") => {
+                let item = match q("item").map(str::parse::<u64>) {
+                    None => None,
+                    Some(Ok(i)) => Some(i),
+                    Some(Err(_)) => return Response::error(400, "item must be an id"),
+                };
+                let clip = match self.clip(item) {
+                    Ok(c) => c,
+                    Err(r) => return r,
+                };
+                let layers: Vec<&Layer> = clip.layers.iter().collect();
+                let videos: Vec<Value> = (0..2)
+                    .map(|i| {
+                        let mut v = json!({ "id": SLOT_NAMES[i], "name": clip.names[i] });
+                        if let Some(info) = clip.infos()[i] {
+                            v["fps"] = info.fps.into();
+                            v["frames"] = (info.last_frame() + 1).into();
+                        }
+                        v
+                    })
+                    .collect();
+                Response::json(
+                    200,
+                    &json!({
+                        "item": clip.head,
+                        "videos": videos,
+                        "sync": clip.sync,
+                        "counts": beat_counts(&clip.beats),
+                        "beats": beats_json(&clip.beats, clip.infos(), &layers),
+                    }),
+                )
+            }
+            ("POST", "/v1/beats") => {
+                let item = body["item"].as_u64();
+                let src = ["events", "beats"].iter().find_map(|k| body.get(*k)).unwrap_or(&body);
+                let incoming = match beats::parse_import(src) {
+                    Ok(v) => v,
+                    Err(e) => return Response::error(400, e),
+                };
+                let clip = match self.clip(item) {
+                    Ok(c) => c,
+                    Err(r) => return r,
+                };
+                let mut list = Vec::new();
+                for inc in incoming {
+                    let mut b = inc.beat;
+                    if let Some(t) = inc.time {
+                        let Some(info) = clip.infos()[0] else {
+                            return Response::error(409, "video A is not open: its frame rate turns the seconds into frames");
+                        };
+                        b.a = Some(beats::frames_of(info, t));
+                    }
+                    list.push(b);
+                }
+                let (tx, rx) = channel();
+                self.send(Command::ImportBeats { item, beats: list, replace: body["replace"].as_bool().unwrap_or(false), reply: tx });
+                match rx.recv_timeout(Duration::from_secs(5)) {
+                    Ok(Ok(v)) => Response::json(200, &v),
+                    Ok(Err(e)) => Response::error(409, e),
+                    Err(_) => Response::error(503, "the app did not answer"),
+                }
+            }
+            ("POST", "/v1/beats/sync") => {
+                let (tx, rx) = channel();
+                self.send(Command::BeatSync(body["on"].as_bool(), tx));
+                match rx.recv_timeout(Duration::from_secs(5)) {
+                    Ok(on) => Response::json(200, &json!({ "ok": true, "sync": on })),
+                    Err(_) => Response::error(503, "the app did not answer"),
+                }
+            }
+            ("POST", p) if p.starts_with("/v1/beats/") => {
+                let id = unescape(&p["/v1/beats/".len()..]);
+                let item = body["item"].as_u64();
+                let state = match body["state"].as_str().or(body["status"].as_str()) {
+                    Some(s) => match Check::parse(s) {
+                        Some(c) => Some(c),
+                        None => return Response::error(400, "state: pending, ok, lost or broken"),
+                    },
+                    None => None,
+                };
+                let note = body["note"].as_str().map(|n| n.trim().to_owned());
+                let author = body["author"].as_str().filter(|a| !a.trim().is_empty()).unwrap_or("agent").to_owned();
+                let a = beats::pair(&body["a"]).map(beats::to_frames);
+                let given = |k: &str| body.get(k).filter(|v| !v.is_null());
+                let b = if body.get("frames").is_some_and(Value::is_null) || body.get("b").is_some_and(Value::is_null) || body["unlink"] == true {
+                    Some(None)
+                } else if let Some(f) = given("frames").or(given("b")) {
+                    match beats::pair(f) {
+                        Some(f) => Some(Some(beats::to_frames(f))),
+                        None => return Response::error(400, "frames: [from, to] on B"),
+                    }
+                } else if let Some(t) = given("time") {
+                    let Some(t) = beats::pair(t) else { return Response::error(400, "time: [from, to] in seconds of B") };
+                    let clip = match self.clip(item) {
+                        Ok(c) => c,
+                        Err(r) => return r,
+                    };
+                    let Some(info) = clip.infos()[1] else { return Response::error(409, "video B is not open: its frame rate turns the seconds into frames") };
+                    Some(Some(beats::frames_of(info, t)))
+                } else {
+                    None
+                };
+                if a.is_none() && b.is_none() && state.is_none() && note.is_none() {
+                    return Response::error(400, "give frames: [from, to] (or time: [from, to] in seconds) where it is on B, or null when it is not there; state: ok | lost | broken | pending; note: TEXT");
+                }
+                let (tx, rx) = channel();
+                self.send(Command::SetBeat { item, id, a, b, state, note, author, reply: tx });
+                match rx.recv_timeout(Duration::from_secs(5)) {
+                    Ok(Ok(beat)) => Response::json(200, &json!({ "ok": true, "beat": beat })),
+                    Ok(Err(e)) => Response::error(404, e),
+                    Err(_) => Response::error(503, "the app did not answer"),
+                }
             }
             ("GET", "/v1/comments") => match q("item") {
                 None => self.current_comments(),
@@ -634,6 +864,15 @@ impl Server {
             }
             ("POST", "/v1/seek") => {
                 let video = body["video"].as_str().and_then(video_index);
+                if let Some(id) = body["beat"].as_str() {
+                    let (tx, rx) = channel();
+                    self.send(Command::SeekBeat { id: id.to_owned(), video, reply: tx });
+                    return match rx.recv_timeout(Duration::from_secs(5)) {
+                        Ok(Ok(())) => Response::json(200, &json!({ "ok": true })),
+                        Ok(Err(e)) => Response::error(404, e),
+                        Err(_) => Response::error(503, "the app did not answer"),
+                    };
+                }
                 self.send(Command::Seek { video, frame: body["frame"].as_i64(), time: body["time"].as_f64() });
                 Response::json(200, &json!({ "ok": true }))
             }
@@ -642,10 +881,26 @@ impl Server {
                 Response::json(200, &json!({ "ok": true }))
             }
             ("POST", "/v1/comments") => {
-                let c: NewComment = match serde_json::from_slice(&req.body) {
+                let mut c: NewComment = match serde_json::from_slice(&req.body) {
                     Ok(c) => c,
                     Err(e) => return Response::error(400, e.to_string()),
                 };
+                // On a beat: its frames on that video, unless frames are given.
+                if let Some(id) = c.beat.clone() {
+                    let Some(slot) = video_index(&c.video) else { return Response::error(400, "video must be A or B") };
+                    let clip = match self.clip(c.item) {
+                        Ok(clip) => clip,
+                        Err(r) => return r,
+                    };
+                    let (i, range) = match clip.beat_range(&id, slot) {
+                        Ok(v) => v,
+                        Err(r) => return r,
+                    };
+                    c.beat = Some(clip.beats[i].id.clone());
+                    if c.frames.is_none() && c.frame.is_none() {
+                        c.frames = range;
+                    }
+                }
                 let (tx, rx) = channel();
                 self.send(Command::AddComment(c, tx));
                 match rx.recv_timeout(Duration::from_secs(5)) {
@@ -774,6 +1029,9 @@ impl Server {
         let s = self.lock();
         let mut v = s.state.clone();
         if let Some(o) = v.as_object_mut() {
+            if !s.beats.is_empty() {
+                o.insert("beats".into(), beat_counts(&s.beats));
+            }
             o.insert("revision".into(), s.revision.into());
             o.insert("handoff".into(), s.handoff.into());
         }
@@ -907,6 +1165,50 @@ impl Server {
         )
     }
 
+    /// The clip on screen, or `item` of the review folder: its videos (with their comments and
+    /// trims), the frame each one shows, its beats.
+    fn clip(&self, item: Option<u64>) -> Result<Clip, Response> {
+        let s = self.lock();
+        let other = item.filter(|id| s.folder.as_ref().is_none_or(|f| f.current != Some(*id)));
+        let Some(id) = other else {
+            return Ok(Clip {
+                head: s.state["item"].clone(),
+                names: std::array::from_fn(|i| s.state["videos"][i]["name"].clone()),
+                frames: std::array::from_fn(|i| s.state["videos"][i]["frame"].as_i64().unwrap_or(0)),
+                inputs: s.inputs.clone(),
+                beats: s.beats.clone(),
+                layers: s.inputs.iter().flatten().flat_map(|i| i.layers.iter().cloned()).collect(),
+                sync: s.state["beat_sync"].as_bool().unwrap_or(false),
+            });
+        };
+        let Some(it) = s.folder.as_ref().and_then(|f| f.items.iter().find(|i| i.id == id)).cloned() else {
+            return Err(Response::error(404, "no such item"));
+        };
+        drop(s);
+        let Some((data, sources)) = item_view(&it) else { return Err(Response::error(500, "its project could not be read")) };
+        let inputs = std::array::from_fn(|i| {
+            let (Some(d), Some(src)) = (&data.slots[i], &sources[i]) else { return None };
+            let info = self.info(src)?;
+            Some(Input {
+                source: src.clone(),
+                start: d.start,
+                end: d.end.unwrap_or(info.duration),
+                speed: if d.speed > 0.0 { d.speed } else { 1.0 },
+                layers: data.layers.iter().filter(|l| l.slot == i).cloned().collect(),
+                info,
+            })
+        });
+        Ok(Clip {
+            head: Self::item_head(&it, false),
+            names: std::array::from_fn(|i| data.slots[i].as_ref().map_or(Value::Null, |s| s.name.clone().into())),
+            frames: [0, 0],
+            inputs,
+            layers: data.all_layers().cloned().collect(),
+            beats: data.beats,
+            sync: data.beat_sync,
+        })
+    }
+
     fn shot(&self, req: &Request) -> Response {
         let q = |k: &str| req.query.get(k).map(String::as_str);
         let item = match q("item") {
@@ -916,34 +1218,14 @@ impl Server {
             },
             None => None,
         };
-        // The videos (with their comments and trims) and the frame each one shows.
-        let (inputs, frames): ([Option<Input>; 2], [i64; 2]) = {
-            let s = self.lock();
-            let other = item.filter(|id| s.folder.as_ref().is_none_or(|f| f.current != Some(*id)));
-            match other {
-                None => (s.inputs.clone(), std::array::from_fn(|i| s.state["videos"][i]["frame"].as_i64().unwrap_or(0))),
-                Some(id) => {
-                    let Some(it) = s.folder.as_ref().and_then(|f| f.items.iter().find(|i| i.id == id)).cloned() else {
-                        return Response::error(404, "no such item");
-                    };
-                    drop(s);
-                    let Some((data, sources)) = item_view(&it) else { return Response::error(500, "its project could not be read") };
-                    let inputs = std::array::from_fn(|i| {
-                        let (Some(d), Some(src)) = (&data.slots[i], &sources[i]) else { return None };
-                        let info = self.info(src)?;
-                        Some(Input {
-                            source: src.clone(),
-                            start: d.start,
-                            end: d.end.unwrap_or(info.duration),
-                            speed: if d.speed > 0.0 { d.speed } else { 1.0 },
-                            layers: data.layers.iter().filter(|l| l.slot == i).cloned().collect(),
-                            info,
-                        })
-                    });
-                    (inputs, [0, 0])
-                }
-            }
+        let clip = match self.clip(item) {
+            Ok(c) => c,
+            Err(r) => return r,
         };
+        if let Some(id) = q("beat") {
+            return self.beat_shot(req, &clip, id);
+        }
+        let (inputs, frames) = (clip.inputs, clip.frames);
         let layer = q("comment").or(q("layer")).and_then(|v| v.parse::<u64>().ok());
         let found = layer.and_then(|id| inputs.iter().flatten().find_map(|i| i.layers.iter().find(|l| l.id == id).map(|l| (i, l))));
         if layer.is_some() && found.is_none() {
@@ -973,6 +1255,47 @@ impl Server {
         let r = mf_thread(move || crate::export::still(&input, frame, height, overlay));
         match r {
             Ok((w, h, rgb)) => Response { status: 200, kind: "image/png", body: crate::export::png(w, h, &rgb) },
+            Err(e) => Response::error(500, format!("{e:?}")),
+        }
+    }
+
+    /// The first (or last) frame of a beat on A and on B side by side, or on one of them; B
+    /// where the beat should be when it is not found there.
+    fn beat_shot(&self, req: &Request, clip: &Clip, id: &str) -> Response {
+        let q = |k: &str| req.query.get(k).map(String::as_str);
+        let at_end = q("at") == Some("end");
+        let slots: Vec<usize> = match q("video") {
+            Some(v) => match video_index(v) {
+                Some(i) => vec![i],
+                None => return Response::error(400, "video must be A or B"),
+            },
+            None => vec![0, 1],
+        };
+        let mut jobs: Vec<(Input, i64)> = Vec::new();
+        for slot in slots {
+            let (_, range) = match clip.beat_range(id, slot) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            if let (Some(input), Some(r)) = (&clip.inputs[slot], range) {
+                jobs.push((input.clone(), if at_end { r[1] } else { r[0] }));
+            }
+        }
+        if jobs.is_empty() {
+            return Response::error(404, "that beat is on no open video");
+        }
+        let height = q("height").and_then(|v| v.parse().ok()).or_else(|| (jobs.len() > 1).then(|| jobs.iter().map(|(i, _)| i.info.height).min().unwrap_or(720).min(720)));
+        let plain = matches!(q("layers"), Some("none") | Some("0") | Some("false"));
+        let r = mf_thread(move || {
+            jobs.iter()
+                .map(|(input, f)| crate::export::still(input, *f, height, if plain { Overlay::None } else { Overlay::All }))
+                .collect::<Result<Vec<_>, _>>()
+        });
+        match r {
+            Ok(images) => {
+                let (w, h, rgb) = side_by_side(images);
+                Response { status: 200, kind: "image/png", body: crate::export::png(w, h, &rgb) }
+            }
             Err(e) => Response::error(500, format!("{e:?}")),
         }
     }
@@ -1008,6 +1331,12 @@ fn endpoints() -> Value {
             "GET /v1/wait?since=REV&handoff=N&timeout=S": "waits until the comments change past revision REV, or the user presses Send to agent (handoff above N)",
             "GET /v1/shot?comment=ID[&at=end][&layers=only|all|none][&height=H]": "PNG of the frame a comment starts (or ends) on, with it drawn",
             "GET /v1/shot?video=A&frame=N[&layers=all|none][&height=H]": "PNG of any frame",
+            "GET /v1/shot?beat=ID[&video=A|B][&at=end][&height=H]": "PNG of a beat's first (last) frame on A and B side by side, or on one of them; B where it should be when it is not found there",
+            "GET /v1/beats[?item=ID]": "the beats (events of A to check on B): frames and seconds on A and B, b_expected (where one not found on B should be), state, note, comments about it",
+            "POST /v1/beats": "{beats: [...] | events: {marks: [...]}, replace, item}: import beats: id, t_s: [from, to] seconds or frames: [from, to] on A, anchor or text, kind. Again: text and frames on A change, what the checks found stays",
+            "POST /v1/beats/ID": "{frames: [from, to] | time: [from, to] | frames: null, state: ok|lost|broken|pending, note, author, item}: where the beat is on B (null: not there) and what the check found",
+            "POST /v1/beats/sync": "{on: true|false}: B plays, A follows it beat by beat (each beat found on both starts together)",
+            "POST /v1/seek {beat: ID, video}": "go to a beat (with the sync on, both videos show it)",
             "POST /v1/comments": "add a comment: {video, frames:[from,to] | frame, text, at:[x,y], color:'#rrggbb', size, name, marks:[{type, points, color, width, text}]}",
             "DELETE /v1/comments/ID": "remove a comment",
             "POST /v1/comments/ID": "{status: fixed|open|accepted, note: TEXT, author}: say a remark is fixed (and how), or answer it",
@@ -1025,6 +1354,7 @@ fn endpoints() -> Value {
             "GET /v1/comments?item=ID|all": "the comments of one clip of the review folder, or of all of them",
             "GET /v1/shot?item=ID&...": "a frame of a clip that is not on screen (with comment=, video=, frame= as above)",
             "item": "POST /v1/comments and DELETE /v1/comments/ID also take an item (a clip not on screen)",
+            "beat": "POST /v1/comments takes beat: ID, the beat it is about; without frames it goes on the beat's frames on that video (on B where it should be, when it is not found there)",
             "status": "each comment has a status: open (to fix), fixed (by you; the person checks it), accepted (checked); and replies",
             "versions": "files named NAME_v2, NAME_v3... in a review folder are versions of NAME; comments carry the version they were made on"
         }

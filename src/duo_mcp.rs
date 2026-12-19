@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::{Conn, NOT_RUNNING, open_files, query};
+use super::{Conn, NOT_RUNNING, enc, open_files, query};
 
 const VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
 const LATEST: &str = "2025-06-18";
@@ -22,7 +22,11 @@ what is meant; fix the animation and render a NEW file next to the old one named
 sequences work too: NAME_v2_0001.png... or a folder NAME_v2 of numbered frames, PNG/JPG/EXR; pass any frame; in a \
 review folder it is picked up as the next version and shown as B next to the one before it as A; elsewhere call \
 add_version); then set_comment_status \"fixed\" with a note on what you changed. The person checks and accepts or \
-reopens. Points are fractions of the frame: [0,0] top left, [1,1] bottom right.";
+reopens. Points are fractions of the frame: [0,0] top left, [1,1] bottom right. \
+QA of a recording against a reference: beats are the events video A (the reference) must show, in order; import_beats \
+puts them on A from a list of events, get_beats lists them with where each one should be on B (b_expected), seek or \
+get_shot with beat shows it, set_beat records where it is on B (a range with slack) and whether it is ok, lost or \
+broken; add_comment with beat explains a problem on either video.";
 
 type Out = Arc<Mutex<std::io::Stdout>>;
 
@@ -173,6 +177,12 @@ fn call(conn: &Conn, name: &str, args: &Value, author: &str) -> Result<Vec<Value
                     q.push(("at", "end".into()));
                 }
             }
+            if let Some(b) = args["beat"].as_str() {
+                q.push(("beat", b.into()));
+                if args["at_end"] == true {
+                    q.push(("at", "end".into()));
+                }
+            }
             if let Some(v) = args["video"].as_str() {
                 q.push(("video", v.into()));
             }
@@ -188,7 +198,7 @@ fn call(conn: &Conn, name: &str, args: &Value, author: &str) -> Result<Vec<Value
             Ok(vec![json!({ "type": "image", "data": base64(&png), "mimeType": "image/png" }), json!({ "type": "text", "text": format!("Frame: {what}") })])
         }
         "add_comment" => {
-            let mut body = pick(args, &["video", "frames", "frame", "text", "at", "color", "size", "name", "item", "marks"]);
+            let mut body = pick(args, &["video", "frames", "frame", "text", "at", "color", "size", "name", "item", "marks", "beat"]);
             body["author"] = args["author"].as_str().unwrap_or(author).into();
             Ok(text(&post(conn, "/v1/comments", &body)?))
         }
@@ -240,7 +250,37 @@ fn call(conn: &Conn, name: &str, args: &Value, author: &str) -> Result<Vec<Value
         }
         "compare_versions" => Ok(text(&post(conn, "/v1/versions/show", &pick(args, &["a", "b", "item"]))?)),
         "reload" => Ok(text(&post(conn, "/v1/reload", &json!({}))?)),
-        "seek" => Ok(text(&post(conn, "/v1/seek", &pick(args, &["video", "frame", "time"]))?)),
+        "seek" => Ok(text(&post(conn, "/v1/seek", &pick(args, &["video", "frame", "time", "beat"]))?)),
+        "get_beats" => {
+            let path = match item_query(args) {
+                Some(i) => format!("/v1/beats?{}", query(&[("item", i)])),
+                None => "/v1/beats".into(),
+            };
+            Ok(text(&get(conn, &path)?))
+        }
+        "import_beats" => {
+            let events = match (args["file"].as_str(), args.get("events").filter(|v| !v.is_null())) {
+                (Some(f), _) => {
+                    let t = std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?;
+                    serde_json::from_str::<Value>(t.trim_start_matches('\u{feff}')).map_err(|e| format!("{f}: {e}"))?
+                }
+                (None, Some(v)) => v.clone(),
+                (None, None) => return Err("give file (a JSON list of events) or events".into()),
+            };
+            let mut body = pick(args, &["replace", "item"]);
+            body["events"] = events;
+            Ok(text(&post(conn, "/v1/beats", &body)?))
+        }
+        "set_beat" => {
+            let id = args["id"].as_str().ok_or("id: the beat's id")?;
+            let mut body = pick(args, &["frames", "time", "state", "note", "item"]);
+            if args["not_found"] == true {
+                body["frames"] = Value::Null;
+            }
+            body["author"] = author.into();
+            Ok(text(&post(conn, &format!("/v1/beats/{}", enc(id)), &body)?))
+        }
+        "beat_sync" => Ok(text(&post(conn, "/v1/beats/sync", &pick(args, &["on"]))?)),
         other => Err(format!("unknown tool {other}")),
     }
 }
@@ -287,10 +327,11 @@ fn tools() -> Vec<Value> {
         tool(
             "get_shot",
             "Frame as an image",
-            "A frame as PNG: the frame a comment starts (or ends) on with the comment drawn, or any frame of video A or B.",
+            "A frame as PNG: the frame a comment starts (or ends) on with the comment drawn, any frame of video A or B, or a beat's first frame on A and B side by side.",
             json!({
                 "comment": { "type": "integer", "description": "A comment's id: its first frame, with it drawn" },
-                "at_end": { "type": "boolean", "description": "With comment: its last frame instead" },
+                "beat": { "type": "string", "description": "A beat's id: its first frame on A and on B side by side (B where it should be when not found there); with video, on that one only" },
+                "at_end": { "type": "boolean", "description": "With comment or beat: its last frame instead" },
                 "video": video, "frame": { "type": "integer" },
                 "layers": { "type": "string", "enum": ["only", "all", "none"], "description": "Which comments to draw (default: that comment only; all for a plain frame)" },
                 "height": { "type": "integer", "description": "Image height in pixels (default 540)" },
@@ -314,6 +355,7 @@ fn tools() -> Vec<Value> {
                     "type": { "type": "string", "enum": ["arrow", "line", "rect", "ellipse", "pen", "text"] },
                     "points": { "type": "array", "items": point }, "color": { "type": "string" }, "width": { "type": "number" }, "text": { "type": "string" }
                 }, "required": ["type", "points"] } },
+                "beat": { "type": "string", "description": "The beat it is about; without frames it lies on the beat's frames on that video" },
                 "item": item
             }),
             &["video"],
@@ -387,9 +429,54 @@ fn tools() -> Vec<Value> {
         tool(
             "seek",
             "Go to a frame",
-            "Moves the playhead of the person's player to a frame or time of video A or B.",
-            json!({ "video": video, "frame": { "type": "integer" }, "time": { "type": "number" } }),
+            "Moves the playhead of the person's player to a frame or time of video A or B, or to a beat.",
+            json!({ "video": video, "frame": { "type": "integer" }, "time": { "type": "number" }, "beat": { "type": "string", "description": "A beat's id: goes to its start (with the sync on, on both videos)" } }),
             &[],
+            &rw,
+        ),
+        tool(
+            "get_beats",
+            "Read beats",
+            "The beats of a clip: the events video A (the reference) must show, in order. Each: id, kind, text (the anchor: what to look for), frames and seconds on A (a, a_time) and on B (b, b_time; null until found), b_expected (where one not found on B should be: between its neighbours), state (pending, ok, lost, broken), note, comments about it. Also counts and whether the sync is on.",
+            json!({ "item": item }),
+            &[],
+            &ro,
+        ),
+        tool(
+            "import_beats",
+            "Import beats",
+            "Puts a list of events on video A as beats: an array, or an object with marks or beats; each has an id, t_s: [from, to] in seconds (or frames: [from, to]) on A, anchor or text, kind. Seconds become frames by the video's own frame rate. Importing again changes the anchors and frames on A and keeps what the checks found; replace starts over.",
+            json!({
+                "file": { "type": "string", "description": "Absolute path of a JSON file with the events" },
+                "events": { "description": "The events themselves, instead of file" },
+                "replace": { "type": "boolean" },
+                "item": item
+            }),
+            &[],
+            &rw,
+        ),
+        tool(
+            "set_beat",
+            "Check a beat",
+            "Records where a beat is on video B and what the check found. Give B's frames (or time in seconds) as a range with some slack; not_found when it is not on B.",
+            json!({
+                "id": { "type": "string" },
+                "frames": { "type": "array", "items": { "type": "integer" }, "minItems": 2, "maxItems": 2, "description": "First and last frame on B" },
+                "time": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2, "description": "Seconds on B, instead of frames" },
+                "not_found": { "type": "boolean", "description": "It is not on B: drops its frames there" },
+                "state": { "type": "string", "enum": ["ok", "lost", "broken", "pending"] },
+                "note": { "type": "string", "description": "What the check found, in words" },
+                "item": item
+            }),
+            &["id"],
+            &rw,
+        ),
+        tool(
+            "beat_sync",
+            "Sync by beats",
+            "Turns on (or off) playing B with A following it beat by beat: every beat found on both starts at the same moment on both sides.",
+            json!({ "on": { "type": "boolean" } }),
+            &["on"],
             &rw,
         ),
     ]

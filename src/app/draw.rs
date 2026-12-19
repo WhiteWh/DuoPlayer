@@ -1010,10 +1010,12 @@ impl App {
         } else if !self.layers.list_open {
             // Collapsed: where the layers are, at a glance, a lane per video.
             let total = self.total();
+            let clocks = [self.clock(0), self.clock(1)];
             for l in self.layers.list.iter().filter(|l| ids.contains(&l.id)) {
                 let s = &self.slots[l.slot];
                 let (Some(info), true) = (s.info(), total > 0.0) else { continue };
-                let f2t = |f: i64| ((info.frame_time(f) - s.start) / s.speed).clamp(0.0, s.length());
+                let clock = &clocks[l.slot];
+                let f2t = |f: i64| clock.t_of(info.frame_time(f)).clamp(0.0, clock.len);
                 let x = |t: f64| hint_rect.left() + hint_rect.width() * (t / total) as f32;
                 let (a, b) = (x(f2t(l.from)), x(f2t(l.to + 1)));
                 let y = hint_rect.center().y + if l.slot == 0 { -3.0 } else { 3.0 };
@@ -1056,14 +1058,26 @@ impl App {
         let left = Rect::from_min_max(row.min, pos2(span.0 - 16.0, row.max.y));
         widgets::badge(p, pos2(left.left() + 12.0, cy), 7.0, layer.slot);
         let name = if layer.name.is_empty() { fill(tr.layer_n, &[&(index + 1)]) } else { layer.name.clone() };
-        let name_g = p.layout_no_wrap(name, if active { semibold(13.0) } else { regular(13.0) }, TEXT);
+        // The name up to the buttons, cut with an ellipsis; the frames after it while they fit.
         let range_g = p.layout_no_wrap(format!("{}–{}", layer.from, layer.to), regular(12.0), TEXT_FAINT);
+        let room = (left.right() - 80.0 - (left.left() + 26.0)).max(0.0);
+        let font = if active { semibold(13.0) } else { regular(13.0) };
+        let full_w = p.layout_no_wrap(name.clone(), font.clone(), TEXT).size().x;
+        let with_range = full_w + 8.0 + range_g.size().x <= room || room - range_g.size().x - 8.0 >= 120.0;
+        let name_room = if with_range { (room - range_g.size().x - 8.0).max(0.0) } else { room };
+        let mut job = egui::text::LayoutJob::simple_singleline(name.clone(), font, TEXT);
+        job.wrap = egui::text::TextWrapping { max_width: name_room, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+        let name_g = p.layout_job(job);
+        let cut = full_w > name_room + 0.5;
         let nw = name_g.size().x;
         let text_color = if layer.visible { TEXT } else { TEXT_FAINT };
         p.galley(pos2(left.left() + 26.0, cy - name_g.size().y / 2.0), name_g, text_color);
-        p.galley(pos2(left.left() + 34.0 + nw, cy - range_g.size().y / 2.0), range_g, TEXT_FAINT);
+        if with_range {
+            p.galley(pos2(left.left() + 34.0 + nw, cy - range_g.size().y / 2.0), range_g, TEXT_FAINT);
+        }
         let name_rect = Rect::from_min_max(pos2(left.left(), row.top()), pos2(left.right() - 76.0, row.bottom()));
         let name_resp = ui.interact(name_rect, Id::unique(("layer-name", id)), Sense::click());
+        let name_resp = if cut { name_resp.on_hover_text(format!("{name}\n{}–{}", layer.from, layer.to)) } else { name_resp };
         if name_resp.clicked() {
             self.layers.active = Some(id);
         }
@@ -1163,15 +1177,17 @@ impl App {
             ui.painter().text(pos2(track.left(), cy), egui::Align2::LEFT_CENTER, fill(tr.video_missing, &[&SLOT_NAMES[layer.slot]]), regular(12.0), TEXT_FAINT);
             return resp;
         };
-        let (start, speed, len) = (s.start, s.speed, s.length());
+        // A following B beat by beat maps through the sync.
+        let clock = self.clock(layer.slot);
+        let len = clock.len;
         let fd = info.frame_dur();
         let last = info.last_frame();
         let color = SLOT_COLORS[layer.slot];
         let x_of = |t: f64| track.left() + track.width() * (t / total).clamp(0.0, 1.0) as f32;
         let t_of = |x: f32| ((x - track.left()) / track.width()).clamp(0.0, 1.0) as f64 * total;
-        let f2t = |f: i64| (info.frame_time(f) - start) / speed;
+        let f2t = |f: i64| clock.t_of(info.frame_time(f));
         // The frame boundary nearest to timeline time `t`.
-        let boundary = |t: f64| ((start + t.clamp(0.0, len) * speed - info.first_pts) / fd).round() as i64;
+        let boundary = |t: f64| ((clock.media_of(t) - info.first_pts) / fd).round() as i64;
         let on_span = |t: f64| (-1e-9..=len + 1e-9).contains(&t);
 
         let (ta, tb) = (f2t(layer.from), f2t(layer.to + 1));
@@ -1208,7 +1224,7 @@ impl App {
                 Grab::To => (from, (boundary(t) - 1).clamp(from, last)),
                 Grab::Move => {
                     let w = to - from;
-                    let f = (from + ((t - t0) * speed / fd).round() as i64).clamp(0, (last - w).max(0));
+                    let f = (from + ((clock.media_raw(t) - clock.media_raw(t0)) / fd).round() as i64).clamp(0, (last - w).max(0));
                     (f, f + w)
                 }
             };

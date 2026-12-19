@@ -2,6 +2,7 @@
 
 mod about;
 mod agent;
+mod beats_ui;
 mod chrome;
 mod draw;
 mod export_ui;
@@ -220,6 +221,8 @@ pub struct App {
 
     project: project_ui::ProjectState,
     layers: draw::LayersState,
+    /// The events to check on B against A (see `crate::beats`).
+    beats: beats_ui::BeatsState,
     export: export_ui::ExportState,
     chrome: chrome::Chrome,
     agent: agent::AgentState,
@@ -320,6 +323,9 @@ enum Action {
     Flip,
     Gray,
     Mute,
+    /// The beat before (-1) or after (1).
+    Beat(i32),
+    BeatSync,
 }
 
 impl App {
@@ -352,6 +358,7 @@ impl App {
             settings: Settings::load(),
             project: Default::default(),
             layers: Default::default(),
+            beats: Default::default(),
             export: Default::default(),
             chrome: Default::default(),
             agent: Default::default(),
@@ -409,6 +416,9 @@ impl App {
     }
 
     fn total(&self) -> f64 {
+        if let Some(t) = self.synced_total() {
+            return t;
+        }
         (0..2).filter(|&i| self.in_use(i)).map(|i| self.slots[i].length()).fold(0.0, f64::max)
     }
 
@@ -579,9 +589,12 @@ impl App {
             Action::Swap => {
                 self.slots.swap(0, 1);
                 self.shown.swap(0, 1);
-                // Layers stay with their video.
+                // Layers and beats stay with their video.
                 for l in &mut self.layers.list {
                     l.slot = 1 - l.slot;
+                }
+                for b in &mut self.beats.list {
+                    std::mem::swap(&mut b.a, &mut b.b);
                 }
                 self.layers.stroke = None;
             }
@@ -609,6 +622,8 @@ impl App {
                 self.settings.muted = !self.settings.muted;
                 self.settings.save();
             }
+            Action::Beat(d) => self.step_beat(d),
+            Action::BeatSync => self.toggle_beat_sync(),
         }
     }
 
@@ -627,6 +642,7 @@ impl App {
         let mut tool = None;
         let (mut step_item, mut done_next, mut panel) = (0, false, false);
         let folder = self.library.ws.is_some();
+        let beats = !self.beats.list.is_empty();
         ctx.input_mut(|i| {
             // Combinations with Ctrl first: plain keys also match them.
             if i.consume_key(cmd_shift, Key::O) {
@@ -668,6 +684,13 @@ impl App {
             if i.consume_key(shift, Key::ArrowRight) {
                 actions.push(Action::Jump(1.0));
             }
+            // Shift + , / . (< and >): from beat to beat; before , and . alone, which match too.
+            if beats && i.consume_key(shift, Key::Comma) {
+                actions.push(Action::Beat(-1));
+            }
+            if beats && i.consume_key(shift, Key::Period) {
+                actions.push(Action::Beat(1));
+            }
             if i.consume_key(none, Key::ArrowLeft) || i.consume_key(none, Key::Comma) {
                 actions.push(Action::Step(-1.0));
             }
@@ -697,6 +720,9 @@ impl App {
             }
             if i.consume_key(none, Key::L) {
                 actions.push(Action::ToggleLoop);
+            }
+            if beats && i.consume_key(shift, Key::S) {
+                actions.push(Action::BeatSync);
             }
             if i.consume_key(none, Key::S) {
                 actions.push(Action::Swap);
@@ -842,11 +868,12 @@ impl App {
 
         let t = self.t;
         let gpu_failed = self.gpu.lock().unwrap_or_else(|e| e.into_inner()).failed();
+        let media = [self.slot_media(0, t).0, self.slot_media(1, t).0];
         for (i, slot) in self.slots.iter_mut().enumerate() {
             if !slot.ready() || !in_use[i] {
                 continue;
             }
-            slot.pos = slot.media_time(t);
+            slot.pos = media[i];
             let pos = slot.pos;
             if let Some(frame) = slot.video.as_mut().and_then(|v| v.update(pos)) {
                 if gpu_failed {
@@ -883,6 +910,8 @@ impl App {
         data.wipe = self.wipe;
         data.versions = self.versions.clone();
         data.shown = self.shown;
+        data.beats = self.beats.list.clone();
+        data.beat_sync = self.beats.sync;
         data
     }
 
@@ -912,6 +941,7 @@ impl App {
         self.t = 0.0;
         self.playing = false;
         self.layers = self.layers.fresh();
+        self.beats = Default::default();
         self.project.path = None;
         self.project.embedded = false;
         self.project.saved = Some(self.snapshot());
@@ -933,6 +963,8 @@ impl App {
         self.looping = d.looping;
         self.blend = d.blend;
         self.wipe = d.wipe.clamp(0.0, 1.0);
+        self.beats.list = d.beats;
+        self.beats.sync = d.beat_sync;
         for (i, (data, source)) in d.slots.into_iter().zip(sources).enumerate() {
             let (Some(data), Some(source)) = (data, source) else { continue };
             self.open_slot(i, data, source, ctx);
@@ -1056,6 +1088,7 @@ impl eframe::App for App {
             .frame(Frame::new().fill(PANEL).inner_margin(Margin { left: 12, right: 16, top: 10, bottom: 8 }))
             .show(ui, |ui| {
                 let track = self.transport(ui);
+                self.beat_rows(ui, track);
                 self.layer_list(ui, track);
             });
         egui::CentralPanel::no_frame().show(ui, |ui| self.viewport(ui));
@@ -1400,13 +1433,15 @@ impl App {
     /// Tells the sound player where the video heard stands.
     fn update_audio(&mut self, waiting: bool) {
         let i = self.heard();
+        // Standing still: at its end, or A waiting for B to reach the next beat.
+        let (media, still) = self.slot_media(i, self.t);
         let slot = &self.slots[i];
         let has_sound = slot.info().is_some_and(|info| info.has_audio);
-        let playing = self.playing && !waiting && self.scrub_resume.is_none() && has_sound && !self.settings.muted && self.t < slot.length();
+        let playing = self.playing && !waiting && self.scrub_resume.is_none() && has_sound && !self.settings.muted && !still;
         self.audio.set(crate::audio::Target {
             source: slot.source.clone().filter(|_| has_sound),
             playing,
-            media: slot.media_time(self.t),
+            media,
             at: self.last_tick.unwrap_or_else(Instant::now),
             rate: slot.speed,
             end: slot.end,
@@ -1760,6 +1795,7 @@ impl App {
     /// The trim bar.
     fn trim_controls(&mut self, ui: &mut Ui, idx: usize) {
         let color = SLOT_COLORS[idx];
+        let clock = self.clock(idx);
         let slot = &mut self.slots[idx];
         let duration = slot.duration();
         let fd = slot.frame_dur();
@@ -1772,7 +1808,7 @@ impl App {
         let out = widgets::trim_bar(ui, Id::unique(("trim", idx)), duration, &mut slot.start, &mut slot.end, fd, pos, color);
         if let Some(v) = out.seek {
             if v >= slot.start && v <= slot.end {
-                retime = Some((v - slot.start) / slot.speed);
+                retime = Some(if clock.synced() { clock.t_of(v) } else { (v - slot.start) / slot.speed });
             }
         }
         if out.start_changed {

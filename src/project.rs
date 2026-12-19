@@ -122,6 +122,13 @@ pub struct ProjectData {
     /// The versions shown as A and B.
     #[serde(default, skip_serializing_if = "is_default")]
     pub shown: [Option<u64>; 2],
+    /// The events to check, in order: frames on A (the reference), where they are on B and
+    /// what the check found (see `crate::beats`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub beats: Vec<crate::beats::Beat>,
+    /// B leads and A follows it beat by beat.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub beat_sync: bool,
 }
 
 fn is_zero(v: &usize) -> bool {
@@ -155,6 +162,8 @@ impl ProjectData {
             wipe: 0.5,
             versions: Vec::new(),
             shown: [None, None],
+            beats: Vec::new(),
+            beat_sync: false,
         }
     }
 

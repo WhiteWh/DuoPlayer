@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use super::{After, App, is_project};
 use crate::theme::SLOT_NAMES;
 use crate::api::{Command, NewComment, NewMark, SharedFolder, SharedItem, comments_json, source_json, versions_json};
+use crate::beats::{self, Beat};
 use crate::workspace::Status;
 use crate::decoder::MediaSource;
 use crate::export::Input;
@@ -28,6 +29,7 @@ pub struct Seen {
     videos: [(Option<MediaSource>, bool, u64); 2],
     /// The review folder: which clip is on screen, and each one's status and comments.
     items: Option<(Option<u64>, Vec<(u64, Status, (usize, usize), bool)>)>,
+    beats: (Vec<Beat>, bool),
 }
 
 #[derive(Default)]
@@ -77,6 +79,7 @@ impl App {
                 (s.source.clone(), s.ready(), s.duration().to_bits())
             }),
             items: self.library.ws.as_ref().map(|w| (w.current, w.items.iter().map(|i| (i.id, i.status, i.comments(), i.hidden)).collect())),
+            beats: (self.beats.list.clone(), self.beats.sync),
         };
         let changed = self.agent.seen.as_ref() != Some(&seen);
         let due = self.agent.published.is_none_or(|t| t.elapsed() >= REFRESH);
@@ -126,6 +129,7 @@ impl App {
             }
             if changed {
                 s.inputs = inputs;
+                s.beats = seen.beats.0.clone();
                 s.revision += 1;
             }
         });
@@ -197,6 +201,8 @@ impl App {
             "videos": videos,
             "versions": versions_json(&data),
             "comments": comments,
+            "beat_sync": self.beats.sync,
+            "beat_sync_active": self.beat_sync().is_some(),
         })
     }
 
@@ -231,7 +237,7 @@ impl App {
                     self.single = i;
                 }
                 self.playing = false;
-                let t = (media - s.start) / s.speed;
+                let t = self.clock(i).t_of(media);
                 self.set_t(t);
             }
             Command::Play(on) => {
@@ -343,8 +349,73 @@ impl App {
                 };
                 let _ = reply.send(r);
             }
+            Command::ImportBeats { item, beats: new, replace, reply } => {
+                let r = self.beats_of(item).map(|list| {
+                    let m = beats::merge(list, new, replace);
+                    json!({ "ok": true, "added": m.added, "updated": m.updated, "removed": m.removed, "total": list.len() })
+                });
+                let _ = reply.send(r);
+            }
+            Command::SetBeat { item, id, a, b, state, note, author, reply } => {
+                let r = self.beats_of(item).and_then(|list| {
+                    let beat = list.iter_mut().find(|x| x.is(&id)).ok_or_else(|| format!("no beat {id:?}: see GET /v1/beats"))?;
+                    if let Some(a) = a {
+                        beat.a = Some(a);
+                    }
+                    if let Some(b) = b {
+                        beat.b = b;
+                    }
+                    if let Some(s) = state {
+                        beat.state = s;
+                    }
+                    if let Some(n) = note {
+                        beat.note = n;
+                    }
+                    if state.is_some() || !beat.note.is_empty() {
+                        beat.author = author;
+                    }
+                    Ok(beat.clone())
+                });
+                let _ = reply.send(r);
+            }
+            Command::SeekBeat { id, video, reply } => {
+                let r = match beats::find(&self.beats.list, &id) {
+                    Some(i) => {
+                        self.go_to_beat(i, video);
+                        Ok(())
+                    }
+                    None => Err(format!("no beat {id:?} in the clip on screen: see GET /v1/beats")),
+                };
+                let _ = reply.send(r);
+            }
+            Command::BeatSync(on, reply) => {
+                self.beats.sync = on.unwrap_or(!self.beats.sync);
+                let _ = reply.send(self.beats.sync);
+            }
         }
         ctx.request_repaint();
+    }
+
+    /// The beats of the clip on screen, or of clip `item` of the review folder.
+    fn beats_of(&mut self, item: Option<u64>) -> Result<&mut Vec<Beat>, String> {
+        let current = self.library.ws.as_ref().and_then(|w| w.current);
+        match item.filter(|&i| Some(i) != current) {
+            None => Ok(&mut self.beats.list),
+            Some(item) => {
+                let ws = self.library.ws.as_mut().ok_or("no review folder is open")?;
+                let it = ws.get_mut(item).ok_or("no such item")?;
+                let data = it.data.as_mut().ok_or("that item is a project file: open it first (POST /v1/items/ID/open)")?;
+                Ok(&mut data.beats)
+            }
+        }
+    }
+
+    /// The id of the beat a comment names, as the clip has it.
+    fn comment_beat(list: &[Beat], c: &NewComment) -> Result<String, String> {
+        match &c.beat {
+            None => Ok(String::new()),
+            Some(id) => list.iter().find(|b| b.is(id)).map(|b| b.id.clone()).ok_or_else(|| format!("no beat {id:?}: see GET /v1/beats")),
+        }
     }
 
     /// A comment on a clip of the review folder that is not on screen.
@@ -361,13 +432,14 @@ impl App {
             return Err("that item has no such video".into());
         }
         let next_id = data.all_layers().map(|l| l.id).max().unwrap_or(0) + 1;
+        let beat = Self::comment_beat(&data.beats, &c)?;
         c.frames = c.frames.or(c.frame.map(|f| [f, f])).or(Some([0, 0]));
         let (marks, name, author) = self.agent_marks(&c)?;
         let [mut from, mut to] = c.frames.unwrap();
         if from > to {
             std::mem::swap(&mut from, &mut to);
         }
-        let layer = Layer { name, marks, author, ..Layer::new(next_id, slot, from.max(0), to.max(0)) };
+        let layer = Layer { name, marks, author, beat, ..Layer::new(next_id, slot, from.max(0), to.max(0)) };
         let it = self.library.ws.as_mut().and_then(|w| w.get_mut(item)).unwrap();
         it.data.as_mut().unwrap().layers.push(layer);
         Ok(next_id)
@@ -389,10 +461,11 @@ impl App {
         }
         let (from, to) = (from.clamp(0, last), to.clamp(0, last));
         let (marks, name, author) = self.agent_marks(&c)?;
+        let beat = Self::comment_beat(&self.beats.list, &c)?;
         self.layers.checkpoint();
         let id = self.layers.next_id;
         self.layers.next_id += 1;
-        self.layers.list.push(Layer { name, marks, author, ..Layer::new(id, slot, from, to) });
+        self.layers.list.push(Layer { name, marks, author, beat, ..Layer::new(id, slot, from, to) });
         Ok(id)
     }
 

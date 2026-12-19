@@ -77,8 +77,8 @@ strings! {
     settings: "Settings", "Настройки";
     language: "Language", "Язык";
     help: "Keyboard shortcuts", "Горячие клавиши";
-    shortcuts: "Space\tplay / pause\n← / →\tprevious / next frame\nShift + ← / →\t±1 second\nHome / End\tstart / end\n1 / 2 / 3\tside by side / overlay / single\nW / X\twipe / difference\n↑ / ↓\topacity, wipe, gain\nO\tonion skin\nWheel / middle drag\tzoom / move the picture\nZ or 0\tfit the picture\nH / G\tmirror / shades of grey\nM\tsound on / off\n[ / ]\tprevious / next pair of versions\nS\tswap A and B\nL\tloop\nD\tdrawing on / off\nP / A / T / E\tpen / arrow / text / eraser\nCtrl + Z / Y\tundo / redo drawing\nCtrl + N / O / S\tnew / open / save project\nCtrl + Shift + O\topen a review folder\nB\tprojects panel\nPgUp / PgDn\tprevious / next clip\nCtrl + Enter\tdone, next clip\nCtrl + E\texport video",
-        "Пробел\tпуск / пауза\n← / →\tкадр назад / вперёд\nShift + ← / →\t±1 секунда\nHome / End\tв начало / в конец\n1 / 2 / 3\tрядом / наложение / одно\nW / X\tшторка / разница\n↑ / ↓\tпрозрачность, шторка, усиление\nO\tкалька\nКолесо / средняя кнопка\tзум / сдвиг картинки\nZ или 0\tвписать картинку\nH / G\tотражение / оттенки серого\nM\tзвук вкл. / выкл.\n[ / ]\tпредыдущая / следующая пара версий\nS\tпоменять A и B\nL\tповтор\nD\tрисование вкл. / выкл.\nP / A / T / E\tперо / стрелка / текст / ластик\nCtrl + Z / Y\tотменить / повторить рисование\nCtrl + N / O / S\tновый / открыть / сохранить проект\nCtrl + Shift + O\tоткрыть папку на просмотр\nB\tпанель проектов\nPgUp / PgDn\tпредыдущий / следующий ролик\nCtrl + Enter\tготово, следующий ролик\nCtrl + E\tэкспорт видео";
+    shortcuts: "Space\tplay / pause\n← / →\tprevious / next frame\nShift + ← / →\t±1 second\nHome / End\tstart / end\n1 / 2 / 3\tside by side / overlay / single\nW / X\twipe / difference\n↑ / ↓\topacity, wipe, gain\nO\tonion skin\nWheel / middle drag\tzoom / move the picture\nZ or 0\tfit the picture\nH / G\tmirror / shades of grey\nM\tsound on / off\n[ / ]\tprevious / next pair of versions\nShift + , / .\tprevious / next beat\nShift + S\tsync by beats\nS\tswap A and B\nL\tloop\nD\tdrawing on / off\nP / A / T / E\tpen / arrow / text / eraser\nCtrl + Z / Y\tundo / redo drawing\nCtrl + N / O / S\tnew / open / save project\nCtrl + Shift + O\topen a review folder\nB\tprojects panel\nPgUp / PgDn\tprevious / next clip\nCtrl + Enter\tdone, next clip\nCtrl + E\texport video",
+        "Пробел\tпуск / пауза\n← / →\tкадр назад / вперёд\nShift + ← / →\t±1 секунда\nHome / End\tв начало / в конец\n1 / 2 / 3\tрядом / наложение / одно\nW / X\tшторка / разница\n↑ / ↓\tпрозрачность, шторка, усиление\nO\tкалька\nКолесо / средняя кнопка\tзум / сдвиг картинки\nZ или 0\tвписать картинку\nH / G\tотражение / оттенки серого\nM\tзвук вкл. / выкл.\n[ / ]\tпредыдущая / следующая пара версий\nShift + , / .\tпредыдущий / следующий бит\nShift + S\tсинхронизация по битам\nS\tпоменять A и B\nL\tповтор\nD\tрисование вкл. / выкл.\nP / A / T / E\tперо / стрелка / текст / ластик\nCtrl + Z / Y\tотменить / повторить рисование\nCtrl + N / O / S\tновый / открыть / сохранить проект\nCtrl + Shift + O\tоткрыть папку на просмотр\nB\tпанель проектов\nPgUp / PgDn\tпредыдущий / следующий ролик\nCtrl + Enter\tготово, следующий ролик\nCtrl + E\tэкспорт видео";
     drop_help: "Drop video files into the window: one goes to a free slot, two fill A and B. A frame of a numbered image sequence (PNG, JPG, EXR) brings the whole sequence. Drop a .duo file to open a project, a folder to review its clips.",
         "Видео можно перетащить в окно: один файл — в свободный слот, два — сразу в A и B. Кадр нумерованной секвенции (PNG, JPG, EXR) откроет всю секвенцию. Файл .duo откроет проект, папка — её ролики на просмотр.";
     minimize: "Minimize", "Свернуть";
@@ -376,6 +376,27 @@ strings! {
     welcome_open_folder: "Open a folder…", "Открыть папку…";
     tokens_label: "To the author, for tokens", "Автору на токены";
     tokens_soon: "the address is coming soon", "адрес скоро появится";
+
+    // Beats: events of A checked on B
+    beats: "Beats", "Биты";
+    beat_sync: "Sync", "Синхр.";
+    beat_sync_tip: "Sync by beats (Shift+S): B plays, A follows it beat by beat. Every beat found on both starts at the same moment on both sides; between beats A plays on, then waits for B on the frame before the next beat.",
+        "Синхронизация по битам (Shift+S): B играет, A идёт за ним от бита к биту. Каждый бит, найденный на обоих видео, начинается на обеих сторонах одновременно; между битами A играет дальше, а потом ждёт B на кадре перед следующим битом.";
+    beat_sync_none: "No beat is found on B yet: give beats their frames on B first.", "Ни один бит ещё не найден на B: сначала укажите битам их кадры на B.";
+    beat_prev: "Previous beat (Shift+,)", "Предыдущий бит (Shift+,)";
+    beat_next: "Next beat (Shift+.)", "Следующий бит (Shift+.)";
+    check_pending: "Not checked", "Не проверен";
+    check_ok: "There", "Есть";
+    check_lost: "Lost", "Потерян";
+    check_broken: "Broken", "Сломан";
+    beat_comments: "Comments on it: {}", "Комментариев к нему: {}";
+    beat_b_start: "On B it starts here", "На B начинается здесь";
+    beat_b_end: "On B it ends here", "На B кончается здесь";
+    beat_unlink: "Not found on B", "Не найден на B";
+    beat_expected: "B: expected in {}–{}", "B: ожидается в {}–{}";
+    beat_not_on_b: "not found", "не найден";
+    beat_hint: "Shift+, / Shift+.: previous / next beat · Shift+S: sync by beats · right click a beat: its state, its frames on B",
+        "Shift+, / Shift+. — предыдущий / следующий бит · Shift+S — синхронизация по битам · правый клик по биту — состояние, кадры на B";
 }
 
 #[cfg(test)]
