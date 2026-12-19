@@ -345,12 +345,20 @@ impl App {
         let works = s.on && self.compare_cut().is_some();
         let resp = widgets::icon_button(ui, Icon::Chevron, 22.0, tr.compare_options);
         egui::Popup::menu(&resp).width(300.0).show(|ui| self.compare_menu(ui));
+        let no_problems = s.on && s.problems && self.compare_cut().is_some_and(|c| c.no_problems);
         let label = match &s.solo {
             Some(id) if s.on => fill(tr.compare_solo, &[id]),
+            _ if no_problems => format!("{} · {}", tr.compare, tr.compare_no_problems),
             _ => tr.compare.to_owned(),
         };
         let chip = check_chip(ui, &label, s.on, if works { ACCENT } else { TEXT_FAINT });
-        let tip = if s.on && !works { format!("{}\n\n{}", tr.compare_tip, tr.compare_none) } else { tr.compare_tip.to_owned() };
+        let tip = if s.on && !works {
+            format!("{}\n\n{}", tr.compare_tip, tr.compare_none)
+        } else if no_problems {
+            format!("{}\n\n{}", tr.compare_tip, tr.compare_no_problems_tip)
+        } else {
+            tr.compare_tip.to_owned()
+        };
         if chip.on_hover_text(tip).clicked() {
             self.set_compare(None);
         }
@@ -399,39 +407,75 @@ impl App {
     /// While comparing: the beat, how fast video `idx` plays it, and whether it waits.
     pub(super) fn compare_tag(&self, idx: usize) -> Option<String> {
         let cut = self.compare_cut()?;
+        let k = cut.at(self.t);
+        Some(self.piece_tag(&cut, k, idx, cut.waits(idx, self.t)))
+    }
+
+    /// Piece `k`'s beat, how fast video `idx` plays it, and whether it waits.
+    fn piece_tag(&self, cut: &Cut, k: usize, idx: usize, waits: bool) -> String {
         let tr = self.tr();
-        let p = &cut.pieces[cut.at(self.t)];
+        let p = &cut.pieces[k];
         let mut parts = Vec::new();
         if let Some(b) = p.beat.and_then(|i| self.beats.list.get(i)) {
             parts.push(b.id.clone());
         }
         let v = p.speed[idx];
         parts.push(if v <= 0.0 { tr.compare_still.to_owned() } else { widgets::fmt_speed((v * 10.0).round() / 10.0) });
-        if cut.waits(idx, self.t) {
+        if waits {
             parts.push(tr.compare_waits.to_owned());
         }
-        Some(parts.join(" · "))
+        parts.join(" · ")
+    }
+
+    /// What piece `k` says over B: a beat not found there, or broken (colour, dashed, text).
+    fn piece_alert(&self, cut: &Cut, k: usize) -> Option<(Color32, bool, String)> {
+        let tr = self.tr();
+        let p = &cut.pieces[k];
+        let b = self.beats.list.get(p.beat?)?;
+        let (color, dashed, mut text) = if p.expected {
+            let r = p.range[1];
+            let at = if r[1] - r[0] < 0.05 { short_time(r[0]) } else { format!("{}–{}", short_time(r[0]), short_time(r[1])) };
+            (DANGER, true, fill(if b.state == Check::Lost { tr.compare_lost } else { tr.compare_unfound }, &[&b.id, &at]))
+        } else if b.state == Check::Broken {
+            (BROKEN, false, fill(tr.compare_broken, &[&b.id]))
+        } else {
+            return None;
+        };
+        if !b.note.is_empty() {
+            text = format!("{text}\n{}", b.note);
+        }
+        Some((color, dashed, text))
+    }
+
+    /// Video `idx` of an export following the comparison: for each piece, its label (and
+    /// over B the outline and words of a beat lost or broken), while it plays and while it waits.
+    pub(super) fn compare_follow(&self, cut: std::sync::Arc<Cut>, idx: usize) -> crate::export::Follow {
+        let rgba = |c: Color32| [c.r(), c.g(), c.b(), 255];
+        let text = |at: [f32; 2], color: [u8; 4], size: f32, t: String| Mark { tool: Tool::Text, points: vec![at], color, width: size, text: t };
+        let marks = (0..cut.pieces.len())
+            .map(|k| {
+                [false, true].map(|waits| {
+                    // At the top right (a box is kept inside the picture), out of the way of
+                    // comments, which mostly start at the left.
+                    let mut out = vec![text([0.99, 0.025], rgba(SLOT_COLORS[idx]), 0.04, format!("{} {}", SLOT_NAMES[idx], self.piece_tag(&cut, k, idx, waits)))];
+                    if let Some((color, _, words)) = self.piece_alert(&cut, k).filter(|_| idx == 1) {
+                        out.push(Mark { tool: Tool::Rect, points: vec![[0.004, 0.006], [0.996, 0.994]], color: rgba(color), width: 0.008, text: String::new() });
+                        let lines = words.lines().count() as f32;
+                        out.push(text([0.03, (0.93 - lines * 0.05).max(0.1)], rgba(color), 0.036, words));
+                    }
+                    out
+                })
+            })
+            .collect();
+        crate::export::Follow { cut, slot: idx, marks }
     }
 
     /// Over B while comparing: a beat not found there outlined where it should be, a broken
     /// one outlined too, with what the check found.
     pub(super) fn compare_overlay(&self, ui: &Ui, rects: [Option<Rect>; 2], area: Rect) {
         let Some(cut) = self.compare_cut() else { return };
-        let p = &cut.pieces[cut.at(self.t)];
-        let (Some(i), Some(r)) = (p.beat, rects[1]) else { return };
-        let Some(b) = self.beats.list.get(i) else { return };
-        let tr = self.tr();
-        let (color, dashed, mut text) = if p.expected {
-            let at = format!("{}–{}", short_time(p.range[1][0]), short_time(p.range[1][1]));
-            (DANGER, true, fill(if b.state == Check::Lost { tr.compare_lost } else { tr.compare_unfound }, &[&b.id, &at]))
-        } else if b.state == Check::Broken {
-            (BROKEN, false, fill(tr.compare_broken, &[&b.id]))
-        } else {
-            return;
-        };
-        if !b.note.is_empty() {
-            text = format!("{text}\n{}", b.note);
-        }
+        let Some(r) = rects[1] else { return };
+        let Some((color, dashed, text)) = self.piece_alert(&cut, cut.at(self.t)) else { return };
         let r = r.intersect(area).shrink(3.0);
         if r.width() < 20.0 || r.height() < 20.0 {
             return;

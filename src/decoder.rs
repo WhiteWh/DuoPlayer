@@ -59,6 +59,34 @@ pub enum VideoError {
     NoDecoder,
     NoVideo,
     Other(String),
+    /// Opened, then its frames could not be decoded.
+    Decode(String),
+}
+
+impl VideoError {
+    /// For agents: not_found, unsupported, no_decoder, no_video, open_failed or decode_failed.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            VideoError::NotFound => "not_found",
+            VideoError::Unsupported => "unsupported",
+            VideoError::NoDecoder => "no_decoder",
+            VideoError::NoVideo => "no_video",
+            VideoError::Other(_) => "open_failed",
+            VideoError::Decode(_) => "decode_failed",
+        }
+    }
+
+    /// In words, for agents.
+    pub fn describe(&self) -> String {
+        match self {
+            VideoError::NotFound => "the file is not there".into(),
+            VideoError::Unsupported => "not a format Windows can read".into(),
+            VideoError::NoDecoder => "no decoder for its codec is installed".into(),
+            VideoError::NoVideo => "it has no video track".into(),
+            VideoError::Other(m) => format!("could not be opened or decoded: {m}"),
+            VideoError::Decode(m) => format!("opened, but its frames could not be decoded: {m}"),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -338,6 +366,8 @@ struct State {
     quit: bool,
     /// Reader seeks so far (diagnostics and tests).
     seeks: u64,
+    /// Decoding stopped on errors after the file opened.
+    failed: Option<VideoError>,
 }
 
 struct Shared {
@@ -366,7 +396,7 @@ pub struct Video {
 impl Video {
     pub fn open(source: MediaSource, ctx: egui::Context) -> Self {
         let shared = Arc::new(Shared {
-            state: Mutex::new(State { status: Status::Opening, cache: Cache::new(), desired: 0.0, quit: false, seeks: 0 }),
+            state: Mutex::new(State { status: Status::Opening, cache: Cache::new(), desired: 0.0, quit: false, seeks: 0, failed: None }),
             cond: Condvar::new(),
             pool: Arc::new(BufferPool::default()),
         });
@@ -383,8 +413,14 @@ impl Video {
 
     /// Picks up the result of opening the file. Returns true when it changed.
     pub fn poll_status(&mut self) -> bool {
-        if self.info.is_some() || self.error.is_some() {
+        if self.error.is_some() {
             return false;
+        }
+        if self.info.is_some() {
+            // Decoding gave up after the file opened.
+            let failed = self.shared.lock().failed.clone();
+            self.error = failed;
+            return self.error.is_some();
         }
         match &self.shared.lock().status {
             Status::Opening => false,
@@ -485,6 +521,9 @@ fn decoder_thread(source: MediaSource, shared: Arc<Shared>, ctx: egui::Context) 
             let mut st = shared.lock();
             if matches!(st.status, Status::Opening) {
                 st.status = Status::Failed(classify(&e));
+            } else if !st.quit {
+                let msg = e.message();
+                st.failed = Some(VideoError::Decode(format!("{} (0x{:08X})", msg.trim(), e.code().0 as u32)));
             }
         }
         // Free the pictures on this thread, not in the UI.
@@ -500,7 +539,7 @@ fn decoder_thread(source: MediaSource, shared: Arc<Shared>, ctx: egui::Context) 
     }
 }
 
-fn classify(e: &windows::core::Error) -> VideoError {
+pub(crate) fn classify(e: &windows::core::Error) -> VideoError {
     let code = e.code();
     if code == MF_E_UNSUPPORTED_BYTESTREAM_TYPE {
         VideoError::Unsupported

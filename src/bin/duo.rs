@@ -34,6 +34,14 @@ READ
   shot --video A|B --frame N [--layers all|none] [--height H] [--out FILE]
                                  one frame as PNG (default FILE: shot.png)
 
+EXPORT
+  export OUT.mp4 [--height H] [--fps N] [--layers | --no-layers]
+         [--mode side_by_side|overlay|single] [--no-wait]
+                                 the view as on screen to an H.264 MP4: trims, speeds, comments,
+                                 and the comparison beat by beat when it is on (beats compare).
+                                 Waits for it and prints how it ended (--no-wait: at once; then
+                                 GET /v1/export, or status, says how it goes)
+
 COMMENT STATUS (each comment is open: to fix; fixed: by you, the person checks; accepted)
   fixed ID [ID...] [--note TEXT] says you fixed them, and how; the person accepts or reopens
   reply ID TEXT                  answers a comment without changing its status
@@ -692,6 +700,58 @@ fn main() {
             print(&conn.json("POST", "/v1/seek", Some(&body)));
         }
         "beats" => beats_cmd(&conn, &mut args),
+        "export" => {
+            let mut body = json!({});
+            if let Some(h) = args.num::<u64>("--height") {
+                body["height"] = h.into();
+            }
+            if let Some(f) = args.num::<u64>("--fps") {
+                body["fps"] = f.into();
+            }
+            if args.flag("--layers") {
+                body["layers"] = true.into();
+            }
+            if args.flag("--no-layers") {
+                body["layers"] = false.into();
+            }
+            if let Some(m) = args.opt("--mode") {
+                body["mode"] = m.into();
+            }
+            let no_wait = args.flag("--no-wait");
+            let rest = args.rest();
+            let [out] = rest.as_slice() else { fail(1, "duo export OUT.mp4 [--height H] [--fps N] [--layers | --no-layers] [--mode M] [--no-wait]") };
+            let out = std::env::current_dir().map(|d| d.join(out)).unwrap_or_else(|_| PathBuf::from(out));
+            body["path"] = out.display().to_string().into();
+            let started = conn.json("POST", "/v1/export", Some(&body));
+            if no_wait {
+                print(&started);
+                return;
+            }
+            let id = started["id"].as_u64();
+            let frames = started["frames"].as_u64().unwrap_or(0);
+            eprintln!("exporting {} frames to {}", frames, out.display());
+            let mut shown = 0;
+            loop {
+                std::thread::sleep(Duration::from_millis(1000));
+                let e = conn.json("GET", "/v1/export", None);
+                if e["id"].as_u64() != id {
+                    continue;
+                }
+                if e["running"] == true {
+                    let done = e["frames_done"].as_u64().unwrap_or(0);
+                    if frames > 0 && done * 10 / frames > shown {
+                        shown = done * 10 / frames;
+                        eprintln!("{}%", shown * 10);
+                    }
+                    continue;
+                }
+                print(&e);
+                if e["ok"] != true {
+                    std::process::exit(1);
+                }
+                break;
+            }
+        }
         "beat" => {
             let mut body = json!({});
             if let Some(i) = args.num::<u64>("--item") {

@@ -205,6 +205,7 @@ strings! {
         "Нет декодера для этого видео. Для HEVC / AV1 / VP9 установите расширения из Microsoft Store";
     err_no_video: "The file has no video track", "В файле нет видеодорожки";
     err_other: "Could not open the video: {}", "Не удалось открыть видео: {}";
+    err_decode: "The video opened, but its frames could not be decoded: {}", "Видео открылось, но его кадры не декодируются: {}";
 
     // Drag and drop
     release: "Release to open", "Отпустите, чтобы открыть";
@@ -420,6 +421,10 @@ strings! {
     compare_cap: "B up to", "B до";
     compare_problems: "Only lost and broken", "Только потерянные и сломанные";
     compare_all_beats: "All beats", "Все биты";
+    compare_no_problems: "no problems", "проблем нет";
+    export_compare: "The comparison beat by beat, as on screen: each beat starting together, with its labels and outlines.",
+        "Сравнение по битам, как на экране: каждый бит начинается одновременно, с подписями и рамками.";
+    compare_no_problems_tip: "No beat is lost or broken: all of them are shown.", "Ни один бит не потерян и не сломан: показаны все.";
     compare_beat: "Diff of this beat", "Дифф этого бита";
     compare_beat_tip: "This beat on A and B, over and over, with a second around it", "Этот бит на A и B по кругу, с секундой до и после";
     compare_solo: "Beat {} on its own", "Только бит {}";

@@ -37,7 +37,7 @@ fn key(s: &MediaSource) -> Key {
 
 fn render(source: &MediaSource) -> Result<(VideoInfo, ColorImage), String> {
     let (_, info) = unsafe { crate::decoder::Source::open(source) }.map_err(|e| e.message())?;
-    let input = Input { source: source.clone(), info: info.clone(), start: 0.0, end: info.duration, speed: 1.0, layers: Vec::new() };
+    let input = Input { source: source.clone(), info: info.clone(), start: 0.0, end: info.duration, speed: 1.0, layers: Vec::new(), follow: None };
     // A frame a quarter in: past fades from black, still telling.
     let frame = info.last_frame() / 4;
     let (w, h, rgb) = crate::export::still(&input, frame, Some(HEIGHT), Overlay::None).map_err(|e| format!("{e:?}"))?;

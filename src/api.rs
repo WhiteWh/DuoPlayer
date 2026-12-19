@@ -139,6 +139,8 @@ pub enum Command {
     BeatSync(Option<bool>, Sender<bool>),
     /// The comparison beat by beat: what to change (see `POST /v1/compare`); replies with it.
     Compare(Value, Sender<Result<Value, String>>),
+    /// Export the view to an MP4 (see `POST /v1/export`).
+    Export(Value, Sender<Result<Value, String>>),
 }
 
 /// A clip of the review folder, as the API sees it.
@@ -506,7 +508,7 @@ struct Server {
     token: String,
     port: u16,
     /// Details of videos of clips not on screen, read once.
-    infos: Arc<Mutex<HashMap<(MediaSource, Option<std::time::SystemTime>), Option<VideoInfo>>>>,
+    infos: Arc<Mutex<HashMap<(MediaSource, Option<std::time::SystemTime>), Result<VideoInfo, crate::decoder::VideoError>>>>,
 }
 
 /// A clip's state: from its project file, or from the review folder.
@@ -744,6 +746,16 @@ impl Server {
                 }
             }
             ("GET", "/v1/compare") => Response::json(200, &self.lock().state["compare"]),
+            ("GET", "/v1/export") => Response::json(200, &self.lock().state["export"]),
+            ("POST", "/v1/export") => {
+                let (tx, rx) = channel();
+                self.send(Command::Export(body, tx));
+                match rx.recv_timeout(Duration::from_secs(5)) {
+                    Ok(Ok(v)) => Response::json(200, &v),
+                    Ok(Err(e)) => Response::error(409, e),
+                    Err(_) => Response::error(503, "the app did not answer"),
+                }
+            }
             ("POST", "/v1/compare") => {
                 let (tx, rx) = channel();
                 self.send(Command::Compare(body, tx));
@@ -1024,6 +1036,11 @@ impl Server {
 
     /// Details of a video of a clip not on screen.
     fn info(&self, s: &MediaSource) -> Option<VideoInfo> {
+        self.probe(s).ok()
+    }
+
+    /// What a video is, or why it can not be read.
+    fn probe(&self, s: &MediaSource) -> Result<VideoInfo, crate::decoder::VideoError> {
         let modified = match s {
             MediaSource::File(p) => crate::workspace::modified(p),
             MediaSource::Region { file, .. } => crate::workspace::modified(file),
@@ -1032,7 +1049,7 @@ impl Server {
         if let Some(i) = self.infos.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
             return i.clone();
         }
-        let info = mf_thread(|| unsafe { crate::decoder::Source::open(s) }.ok().map(|(_, i)| i));
+        let info = mf_thread(|| unsafe { crate::decoder::Source::open(s) }.map(|(_, i)| i).map_err(|e| crate::decoder::classify(&e)));
         self.infos.lock().unwrap_or_else(|e| e.into_inner()).insert(key, info.clone());
         info
     }
@@ -1074,7 +1091,8 @@ impl Server {
         let Some((data, sources)) = item_view(it) else {
             return json!({ "item": head, "videos": [], "comments": [], "error": "its project could not be read" });
         };
-        let infos: [Option<VideoInfo>; 2] = std::array::from_fn(|i| sources[i].as_ref().and_then(|s| self.info(s)));
+        let probed: [Option<Result<VideoInfo, crate::decoder::VideoError>>; 2] = std::array::from_fn(|i| sources[i].as_ref().map(|s| self.probe(s)));
+        let infos: [Option<VideoInfo>; 2] = std::array::from_fn(|i| probed[i].clone().and_then(Result::ok));
         let videos: Vec<Value> = (0..2)
             .filter_map(|i| {
                 let d = data.slots[i].as_ref()?;
@@ -1085,6 +1103,10 @@ impl Server {
                 }
                 if let Some(l) = data.shown_label(i) {
                     o.insert("version".into(), l.into());
+                }
+                if let Some(Err(e)) = &probed[i] {
+                    o.insert("error".into(), e.describe().into());
+                    o.insert("error_kind".into(), e.kind().into());
                 }
                 if let Some(info) = &infos[i] {
                     o.insert("width".into(), info.width.into());
@@ -1208,6 +1230,7 @@ impl Server {
                 speed: if d.speed > 0.0 { d.speed } else { 1.0 },
                 layers: data.layers.iter().filter(|l| l.slot == i).cloned().collect(),
                 info,
+                follow: None,
             })
         });
         Ok(Clip {
@@ -1350,6 +1373,8 @@ fn endpoints() -> Value {
             "POST /v1/beats/sync": "{on: true|false}: B plays, A follows it beat by beat (each beat found on both starts together)",
             "GET /v1/compare": "the comparison beat by beat: on, gaps, cap, problems, beats, beat (one on its own), and while it shows: the piece at the playhead (beat, speed of A and B, who waits)",
             "POST /v1/compare": "{on, gaps: fit|cut|keep, cap: 2|4|8, problems, beats: [IDs] (none: all), beat: ID (that one over and over; null: all)}: compare beat by beat: each beat starts together on A and B, A at its pace, B sped up or slowed down to take as long (up to cap); a beat not found on B is shown where it should be, outlined",
+            "POST /v1/export": "{path: FULL.mp4, height, fps, layers: true|false, mode: side_by_side|overlay|single}: export the view as on screen (trims, speeds, comments, and the comparison beat by beat when it is on) to an H.264 MP4; runs in the background",
+            "GET /v1/export": "the export: running with frames_done of frames, or how the last one ended (ok, error)",
             "POST /v1/seek {beat: ID, video}": "go to a beat (with the sync on, both videos show it)",
             "POST /v1/comments": "add a comment: {video, frames:[from,to] | frame, text, at:[x,y], color:'#rrggbb', size, name, marks:[{type, points, color, width, text}]}",
             "DELETE /v1/comments/ID": "remove a comment",

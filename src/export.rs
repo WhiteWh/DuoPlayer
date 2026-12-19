@@ -33,15 +33,32 @@ pub struct Input {
     pub end: f64,
     pub speed: f64,
     pub layers: Vec<Layer>,
+    /// The comparison beat by beat, when the video follows it.
+    pub follow: Option<Follow>,
+}
+
+/// A video of an export following the comparison beat by beat (see `crate::compare`).
+#[derive(Clone)]
+pub struct Follow {
+    pub cut: Arc<crate::compare::Cut>,
+    pub slot: usize,
+    /// For each piece, what is drawn over the video: while it plays, and while it waits.
+    pub marks: Vec<[Vec<Mark>; 2]>,
 }
 
 impl Input {
     fn length(&self) -> f64 {
-        ((self.end - self.start) / self.speed).max(0.0)
+        match &self.follow {
+            Some(f) => f.cut.total(),
+            None => ((self.end - self.start) / self.speed).max(0.0),
+        }
     }
 
     /// Same as the player: past its end a video holds its last frame.
     fn media_time(&self, t: f64) -> f64 {
+        if let Some(f) = &self.follow {
+            return f.cut.media(f.slot, t.clamp(0.0, f.cut.total())).0;
+        }
         let t = t.clamp(0.0, self.length());
         (self.start + t * self.speed).min(self.end - 0.0005).max(self.start)
     }
@@ -198,13 +215,18 @@ struct Track {
 impl Track {
     fn open(input: &Input) -> Result<Self, ExportError> {
         let (mut src, _) = unsafe { Source::open(&input.source)? };
-        src.seek(input.start)?;
+        src.seek(input.media_time(0.0))?;
         Ok(Self { src, input: input.clone(), pool: Arc::default(), cur: None, picture: None, next: None, eof: false })
     }
 
     /// Moves to the frame shown at media time `m`.
     fn advance(&mut self, m: f64) -> Result<(), ExportError> {
         let fd = self.input.info.frame_dur();
+        // Back, or far ahead (the comparison cuts and repeats): seek there.
+        if self.cur.as_ref().is_some_and(|c| m < c.pts - EPS || m > c.pts + 2.0) {
+            self.src.seek(m)?;
+            (self.cur, self.next, self.picture, self.eof) = (None, None, None, false);
+        }
         loop {
             if self.next.is_none() && !self.eof {
                 match self.src.read(fd)? {
@@ -310,6 +332,18 @@ fn run(inputs: &[Option<Input>; 2], s: &Settings, progress: &Progress) -> Result
                         text.draw(m, &mut canvas, w, h, rect);
                     }
                 }
+            }
+        }
+        // The comparison: which beat, how fast, who waits; a beat lost or broken outlined.
+        for i in 0..2 {
+            let (Some(track), Some(rect)) = (tracks[i].as_ref(), plan.rects[i]) else { continue };
+            let Some(f) = &track.input.follow else { continue };
+            let Some(marks) = f.marks.get(f.cut.at(t)) else { continue };
+            let marks = &marks[f.cut.waits(f.slot, t) as usize];
+            let lines: Vec<&Mark> = marks.iter().filter(|m| m.tool != Tool::Text).collect();
+            crate::layers::rasterize(&lines, &mut canvas, w, h, rect);
+            for m in marks.iter().filter(|m| m.tool == Tool::Text) {
+                text.draw(m, &mut canvas, w, h, rect);
             }
         }
         to_nv12(&canvas, &mut nv12, w, h, threads);
@@ -645,7 +679,7 @@ mod tests {
             let _ = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
             Source::open(&MediaSource::File(path.into())).unwrap()
         };
-        Input { source: MediaSource::File(path.into()), end: info.duration, info, start: 0.0, speed: 1.0, layers: Vec::new() }
+        Input { source: MediaSource::File(path.into()), end: info.duration, info, start: 0.0, speed: 1.0, layers: Vec::new(), follow: None }
     }
 
     fn frame_index(p: &Picture) -> usize {

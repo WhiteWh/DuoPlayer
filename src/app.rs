@@ -2354,6 +2354,7 @@ fn error_text(tr: &Tr, e: &VideoError) -> String {
         VideoError::NoDecoder => tr.err_decoder.into(),
         VideoError::NoVideo => tr.err_no_video.into(),
         VideoError::Other(m) => fill(tr.err_other, &[m]),
+        VideoError::Decode(m) => fill(tr.err_decode, &[m]),
     }
 }
 

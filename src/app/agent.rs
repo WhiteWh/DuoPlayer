@@ -99,6 +99,7 @@ impl App {
                     end: s.end,
                     speed: s.speed,
                     layers: self.layers.list.iter().filter(|l| l.slot == i).cloned().collect(),
+                    follow: None,
                 })
             })
         }).unwrap_or_default();
@@ -171,7 +172,8 @@ impl App {
                     o.insert("version".into(), l.into());
                 }
                 if let Some(e) = s.error() {
-                    o.insert("error".into(), format!("{e:?}").into());
+                    o.insert("error".into(), e.describe().into());
+                    o.insert("error_kind".into(), e.kind().into());
                 }
                 if let Some(info) = s.info() {
                     o.insert("width".into(), info.width.into());
@@ -216,6 +218,7 @@ impl App {
             "beat_sync": self.beats.sync,
             "beat_sync_active": self.beat_sync().is_some(),
             "compare": self.compare_json(),
+            "export": self.export_json(),
         })
     }
 
@@ -408,6 +411,9 @@ impl App {
             Command::Compare(body, reply) => {
                 let _ = reply.send(self.api_compare(&body));
             }
+            Command::Export(body, reply) => {
+                let _ = reply.send(self.api_export(&body));
+            }
         }
         ctx.request_repaint();
     }
@@ -436,6 +442,10 @@ impl App {
         let r3 = |x: f64| (x * 1000.0).round() / 1000.0;
         let waiting: Vec<&str> = [0, 1].into_iter().filter(|&i| cut.waits(i, self.t)).map(|i| SLOT_NAMES[i]).collect();
         v["active"] = true.into();
+        if cut.no_problems {
+            v["no_problems"] = true.into();
+            v["note"] = "no beat is lost or broken: all are shown".into();
+        }
         v["length"] = r3(cut.total()).into();
         v["shown"] = cut.pieces.iter().filter_map(|p| id(p.beat)).collect::<Vec<_>>().into();
         v["piece"] = json!({

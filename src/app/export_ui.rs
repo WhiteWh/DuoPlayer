@@ -22,6 +22,12 @@ pub struct ExportState {
     dialog: Option<Dialog>,
     job: Option<ExportJob>,
     result: Option<Result<PathBuf, String>>,
+    /// The job was asked for by an agent: its result goes to the API, not to a dialog.
+    by_agent: bool,
+    /// How the last export an agent asked for ended.
+    last: Option<serde_json::Value>,
+    /// Exports agents asked for so far: each one's id.
+    count: u64,
 }
 
 struct Dialog {
@@ -52,6 +58,85 @@ impl App {
         self.export.dialog = Some(Dialog { mode: self.mode, height: None, rate: None, layers: !self.layers.list.is_empty() });
     }
 
+    /// The export for the API: the one running, or how the last one an agent asked for ended.
+    pub(super) fn export_json(&self) -> serde_json::Value {
+        match &self.export.job {
+            Some(job) => {
+                let p = &job.progress;
+                serde_json::json!({
+                    "running": true,
+                    "id": self.export.count,
+                    "by_agent": self.export.by_agent,
+                    "path": job.path.display().to_string(),
+                    "frames_done": p.done.load(Ordering::Relaxed),
+                    "frames": p.total.load(Ordering::Relaxed),
+                })
+            }
+            None => self.export.last.clone().unwrap_or(serde_json::json!({ "running": false })),
+        }
+    }
+
+    /// Starts an export an agent asked for: `{path, height, fps, layers, mode}`.
+    pub(super) fn api_export(&mut self, b: &serde_json::Value) -> Result<serde_json::Value, String> {
+        if self.export.job.is_some() {
+            return Err("an export is already running: see GET /v1/export".into());
+        }
+        if self.export.modal_open() {
+            return Err("the person has the export dialog open".into());
+        }
+        let mut path = PathBuf::from(b["path"].as_str().filter(|p| !p.trim().is_empty()).ok_or("path: where to write the MP4")?);
+        if !path.is_absolute() {
+            return Err("path: give a full path".into());
+        }
+        if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4")) {
+            path.set_extension("mp4");
+        }
+        if path.parent().is_some_and(|d| !d.is_dir()) {
+            return Err(format!("no folder {}", path.parent().unwrap().display()));
+        }
+        if !self.any_ready() {
+            return Err("no video is open".into());
+        }
+        let mode = match b["mode"].as_str() {
+            None => self.mode,
+            Some("side_by_side" | "side") => ViewMode::SideBySide,
+            Some("overlay") => ViewMode::Overlay,
+            Some("single") => ViewMode::Single,
+            Some(m) => return Err(format!("mode {m:?}: side_by_side, overlay or single")),
+        };
+        let height = match b.get("height").filter(|v| !v.is_null()) {
+            None => None,
+            Some(v) => Some(v.as_u64().filter(|h| (120..=2304).contains(h)).ok_or("height: 120 to 2304 pixels")? as usize),
+        };
+        let rate = match b.get("fps").filter(|v| !v.is_null()) {
+            None => None,
+            Some(v) => Some(v.as_u64().filter(|f| (1..=120).contains(f)).ok_or("fps: 1 to 120")? as u32),
+        };
+        let layers = b["layers"].as_bool().unwrap_or(!self.layers.list.is_empty());
+        let d = Dialog { mode, height, rate, layers };
+        let inputs = self.export_inputs(mode);
+        let settings = self.export_settings(&d, path.clone());
+        let plan = export::plan(&inputs, &settings).ok_or("nothing to export")?;
+        let fps = settings.fps.0 as f64 / settings.fps.1 as f64;
+        let compare = inputs.iter().flatten().any(|i| i.follow.is_some());
+        self.playing = false;
+        self.export.job = Some(ExportJob::start(inputs, settings));
+        self.export.by_agent = true;
+        self.export.last = None;
+        self.export.count += 1;
+        Ok(serde_json::json!({
+            "started": true,
+            "id": self.export.count,
+            "path": path.display().to_string(),
+            "width": plan.width,
+            "height": plan.height,
+            "fps": fps,
+            "frames": plan.frames,
+            "length": (plan.frames as f64 / fps * 100.0).round() / 100.0,
+            "compare": compare,
+        }))
+    }
+
     pub(super) fn cancel_export(&mut self) {
         if let Some(job) = &self.export.job {
             job.progress.cancel.store(true, Ordering::Relaxed);
@@ -60,6 +145,8 @@ impl App {
 
     /// The videos exported in `mode`: one in the single mode.
     fn export_inputs(&self, mode: ViewMode) -> [Option<Input>; 2] {
+        // The comparison beat by beat, as on screen (not in a single video).
+        let cut = if mode == ViewMode::Single { None } else { self.compare_cut().map(std::sync::Arc::new) };
         std::array::from_fn(|i| {
             if mode == ViewMode::Single && i != self.single {
                 return None;
@@ -73,6 +160,7 @@ impl App {
                 end: s.end,
                 speed: s.speed,
                 layers: self.layers.list.iter().filter(|l| l.slot == i).cloned().collect(),
+                follow: cut.as_ref().map(|c| self.compare_follow(c.clone(), i)),
             })
         })
     }
@@ -101,6 +189,17 @@ impl App {
         let Some(job) = &mut self.export.job else { return };
         match job.poll() {
             None => ctx.request_repaint_after(Duration::from_millis(100)),
+            Some(r) if self.export.by_agent => {
+                let path = job.path.display().to_string();
+                self.export.job = None;
+                self.export.by_agent = false;
+                let id = self.export.count;
+                self.export.last = Some(match r {
+                    Ok(()) => serde_json::json!({ "running": false, "id": id, "ok": true, "path": path }),
+                    Err(ExportError::Cancelled) => serde_json::json!({ "running": false, "id": id, "ok": false, "path": path, "error": "cancelled" }),
+                    Err(ExportError::Failed(e)) => serde_json::json!({ "running": false, "id": id, "ok": false, "path": path, "error": e }),
+                });
+            }
             Some(r) => {
                 let path = job.path.clone();
                 self.export.job = None;
@@ -179,6 +278,9 @@ impl App {
                 let summary = fill(tr.export_summary, &[&plan.width, &plan.height, &trim_num(fps), &fmt_time(plan.frames as f64 / fps, 2)]);
                 ui.add_space(4.0);
                 ui.label(RichText::new(summary).font(regular(12.5)).color(TEXT_FAINT));
+            }
+            if inputs.iter().flatten().any(|i| i.follow.is_some()) {
+                ui.label(RichText::new(tr.export_compare).font(regular(12.5)).color(ACCENT_TEXT));
             }
             ui.add_space(14.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

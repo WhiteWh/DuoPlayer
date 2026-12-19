@@ -282,6 +282,26 @@ fn call(conn: &Conn, name: &str, args: &Value, author: &str) -> Result<Vec<Value
             Ok(text(&post(conn, &format!("/v1/beats/{}", enc(id)), &body)?))
         }
         "beat_sync" => Ok(text(&post(conn, "/v1/beats/sync", &pick(args, &["on"]))?)),
+        "export_video" => {
+            let mut body = pick(args, &["path", "height", "fps", "layers", "mode"]);
+            if body["path"].as_str().is_none_or(|p| p.trim().is_empty()) {
+                return Err("path: the full path of the MP4 to write".into());
+            }
+            if body.get("mode").is_none() {
+                body.as_object_mut().unwrap().remove("mode");
+            }
+            let started = post(conn, "/v1/export", &body)?;
+            let id = started["id"].as_u64();
+            // Waits for it, up to an hour.
+            for _ in 0..3600 {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                let e = get(conn, "/v1/export")?;
+                if e["id"].as_u64() == id && e["running"] != true {
+                    return if e["ok"] == true { Ok(text(&e)) } else { Err(e["error"].as_str().unwrap_or("the export failed").to_owned()) };
+                }
+            }
+            Err("the export is still running after an hour: see GET /v1/export".into())
+        }
         "beat_compare" => {
             // Here null means "none": all beats again.
             let body: serde_json::Map<String, Value> =
@@ -484,6 +504,20 @@ fn tools() -> Vec<Value> {
             "Turns on (or off) playing B with A following it beat by beat: every beat found on both starts at the same moment on both sides.",
             json!({ "on": { "type": "boolean" } }),
             &["on"],
+            &rw,
+        ),
+        tool(
+            "export_video",
+            "Export the view to MP4",
+            "Writes the view as on screen to an H.264 MP4: side by side or overlay, trims, speeds, comments (layers), and the comparison beat by beat when it is on (beat_compare): a demo of a diff to hand on. Waits until it is written; the person sees its progress and can cancel it.",
+            json!({
+                "path": { "type": "string", "description": "Full path of the MP4 to write" },
+                "height": { "type": "integer", "description": "Output height in pixels; default: the videos' own" },
+                "fps": { "type": "integer", "description": "Frame rate; default: the videos' own" },
+                "layers": { "type": "boolean", "description": "Draw the comments; default: when there are some" },
+                "mode": { "type": "string", "enum": ["side_by_side", "overlay", "single"], "description": "Default: as on screen" }
+            }),
+            &["path"],
             &rw,
         ),
         tool(

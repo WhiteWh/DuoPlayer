@@ -120,10 +120,13 @@ pub struct Cut {
     /// Each video's trim, and the length of a frame of it.
     trim: [[f64; 2]; 2],
     frame: [f64; 2],
+    /// Only problems were asked for, but no beat is lost or broken: all are shown.
+    pub no_problems: bool,
 }
 
-/// Which beats the comparison shows: positions in `list`, in A's order.
-fn chosen(list: &[Beat], order: &[usize], s: &Settings) -> Vec<usize> {
+/// Which beats the comparison shows: positions in `list`, in A's order; and whether only
+/// problems were asked for but there are none (then it shows them all).
+fn chosen(list: &[Beat], order: &[usize], s: &Settings) -> (Vec<usize>, bool) {
     let keep = |i: usize| -> bool {
         if let Some(id) = &s.solo {
             return list[i].is(id);
@@ -136,9 +139,13 @@ fn chosen(list: &[Beat], order: &[usize], s: &Settings) -> Vec<usize> {
     let mut out: Vec<usize> = (0..order.len()).filter(|&k| keep(order[k])).collect();
     if s.problems && s.solo.is_none() {
         let bad = |k: usize| matches!(list[order[k]].state, Check::Lost | Check::Broken);
-        out = out.iter().copied().filter(|&k| bad(k) || (k > 0 && bad(k - 1)) || order.get(k + 1).is_some_and(|_| bad(k + 1))).collect();
+        let only: Vec<usize> = out.iter().copied().filter(|&k| bad(k) || (k > 0 && bad(k - 1)) || order.get(k + 1).is_some_and(|_| bad(k + 1))).collect();
+        if only.is_empty() {
+            return (out, true);
+        }
+        out = only;
     }
-    out
+    (out, false)
 }
 
 impl Cut {
@@ -146,7 +153,7 @@ impl Cut {
     pub fn new(list: &[Beat], info: [&VideoInfo; 2], trim: [[f64; 2]; 2], s: &Settings) -> Option<Cut> {
         let mut order: Vec<usize> = (0..list.len()).filter(|&i| list[i].a.is_some()).collect();
         order.sort_by_key(|&i| list[i].a.map(|r| r[0]));
-        let chosen = chosen(list, &order, s);
+        let (chosen, no_problems) = chosen(list, &order, s);
         if chosen.is_empty() {
             return None;
         }
@@ -167,7 +174,7 @@ impl Cut {
                 None => ([a, span(1, beats::expected(list, i, 1, info[1].last_frame()))], true),
             }
         };
-        let mut cut = Cut { pieces: Vec::new(), trim, frame };
+        let mut cut = Cut { pieces: Vec::new(), trim, frame, no_problems };
         let between = |r0: [[f64; 2]; 2], r1: [[f64; 2]; 2]| [[r0[0][1], r1[0][0].max(r0[0][1])], [r0[1][1], r1[1][0].max(r0[1][1])]];
         let first = chosen[0];
         let last = *chosen.last().unwrap();
@@ -373,6 +380,12 @@ mod tests {
         // No head or tail: the first and last beats are not shown.
         assert_eq!(c.pieces.first().unwrap().beat, Some(2));
         assert_eq!(c.pieces.last().unwrap().beat, Some(4));
+        assert!(!c.no_problems);
+        // None lost or broken: all of them, and it says so.
+        list[3].state = Check::Ok;
+        let c = cut(&list, &Settings { problems: true, ..Settings::default() });
+        assert!(c.no_problems);
+        assert_eq!(c.pieces.iter().filter(|p| p.beat.is_some()).count(), 6);
     }
 
     #[test]
