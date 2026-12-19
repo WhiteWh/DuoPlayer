@@ -7,6 +7,7 @@ use eframe::egui::{self, Align, Color32, CursorIcon, Id, Label, Layout, Rect, Ri
 use super::App;
 use crate::beats::{self, Beat, Check, Sync};
 use crate::i18n::{Tr, fill};
+use crate::layers::{Layer, Mark, State, Tool};
 use crate::project::ViewMode;
 use crate::theme::*;
 use crate::widgets::{self, Icon};
@@ -14,6 +15,10 @@ use crate::widgets::{self, Icon};
 const LANE_H: f32 = 30.0;
 const INFO_H: f32 = 26.0;
 const BROKEN: Color32 = Color32::from_rgb(0xF5, 0xC5, 0x42);
+/// Comments by agents, told apart from yours.
+const AGENT: Color32 = Color32::from_rgb(0xC0, 0x9B, 0xFF);
+/// The head line of a comment in a ticket: who, video, frames, state.
+const COMMENT_HEAD: f32 = 18.0;
 
 #[derive(Default)]
 pub struct BeatsState {
@@ -32,6 +37,40 @@ pub struct BeatsState {
     note_edit: Option<(String, String)>,
     /// The beat the panel last scrolled to.
     shown: Option<String>,
+    /// A comment being typed on the beat at hand.
+    draft: Option<Draft>,
+}
+
+struct Draft {
+    beat: String,
+    text: String,
+    slot: usize,
+}
+
+/// A comment about a beat, as its ticket lists it.
+struct BeatComment {
+    id: u64,
+    slot: usize,
+    author: String,
+    mine: bool,
+    from: i64,
+    to: i64,
+    state: State,
+    text: String,
+    tip: String,
+}
+
+impl BeatComment {
+    fn of(l: &Layer, tr: &Tr) -> Self {
+        let text: Vec<&str> = l.marks.iter().filter(|m| m.tool == Tool::Text).map(|m| m.text.as_str()).collect();
+        let text = if text.is_empty() { if l.name.is_empty() { format!("#{}", l.id) } else { l.name.clone() } } else { text.join("\n") };
+        let who = if l.author.is_empty() { tr.you.to_owned() } else { l.author.clone() };
+        let mut tip = format!("{who} · {} {}–{}\n{text}", SLOT_NAMES[l.slot], l.from, l.to);
+        for r in &l.replies {
+            tip.push_str(&format!("\n\n{}: {}", if r.author.is_empty() { tr.you } else { r.author.as_str() }, r.text));
+        }
+        Self { id: l.id, slot: l.slot, author: l.author.clone(), mine: l.author.is_empty(), from: l.from, to: l.to, state: l.state, text, tip }
+    }
 }
 
 /// Which beats the panel lists.
@@ -613,8 +652,8 @@ impl App {
         }
     }
 
-    /// One beat in the panel: id, state, the anchor, where it is on A and B, the note; the
-    /// note being written, when it is this one.
+    /// One beat in the panel: id, state, the anchor, where it is on A and B, the note, the
+    /// comments about it (yours and agents'); on the beat at hand a field to add one.
     fn beat_ticket(&mut self, ui: &mut Ui, i: usize, current: bool) -> egui::Response {
         let tr = self.tr();
         let b = self.beats.list[i].clone();
@@ -622,8 +661,8 @@ impl App {
         let inner = width - 22.0;
         let color = check_color(b.state);
         let p = ui.painter().clone();
-        let wrapped = |text: String, font: egui::FontId, color: Color32, rows: usize| {
-            let mut job = egui::text::LayoutJob::simple(text, font, color, inner);
+        let wrapped = |text: String, font: egui::FontId, color: Color32, rows: usize, w: f32| {
+            let mut job = egui::text::LayoutJob::simple(text, font, color, w);
             job.wrap.max_rows = rows;
             job.wrap.overflow_character = Some('…');
             p.layout_job(job)
@@ -631,7 +670,7 @@ impl App {
         let id_g = p.layout_no_wrap(b.id.clone(), semibold(13.5), TEXT);
         let state_g = p.layout_no_wrap(check_name(tr, b.state).to_owned(), semibold(12.0), color);
         let kind_g = (!b.kind.is_empty()).then(|| p.layout_no_wrap(b.kind.clone(), regular(12.0), TEXT_FAINT));
-        let anchor_g = (!b.text.is_empty()).then(|| wrapped(b.text.clone(), regular(12.5), TEXT_DIM, 2));
+        let anchor_g = (!b.text.is_empty()).then(|| wrapped(b.text.clone(), regular(12.5), TEXT_DIM, 2, inner));
         let a_line = b.a.map(|r| format!("A  {}", self.range_text(0, r)));
         let b_line = match b.b {
             Some(r) => format!("B  {}", self.range_text(1, r)),
@@ -643,28 +682,32 @@ impl App {
                 None => format!("B  {}", tr.beat_not_on_b),
             },
         };
-        let where_g = wrapped([a_line, Some(b_line)].into_iter().flatten().collect::<Vec<_>>().join("\n"), regular(12.0), TEXT_FAINT, 3);
+        let where_g = wrapped([a_line, Some(b_line)].into_iter().flatten().collect::<Vec<_>>().join("\n"), regular(12.0), TEXT_FAINT, 3, inner);
         let note = if b.note.is_empty() { None } else { Some(if b.author.is_empty() { b.note.clone() } else { format!("{}: {}", b.author, b.note) }) };
-        let note_g = note.map(|n| wrapped(n, regular(12.5), TEXT, 3));
-        let comments = self.layers.list.iter().filter(|l| l.beat.eq_ignore_ascii_case(&b.id)).count();
-        let comments_g = (comments > 0).then(|| p.layout_no_wrap(fill(tr.beat_comments, &[&comments]), regular(11.5), TEXT_FAINT));
+        let note_g = note.map(|n| wrapped(n, regular(12.5), TEXT, 3, inner));
+        let comments: Vec<BeatComment> = self.layers.list.iter().filter(|l| l.beat.eq_ignore_ascii_case(&b.id)).map(|l| BeatComment::of(l, tr)).collect();
+        let comment_gs: Vec<_> = comments.iter().map(|c| wrapped(c.text.clone(), regular(12.0), TEXT_DIM, 2, inner - 16.0)).collect();
         let editing = self.beats.note_edit.as_ref().is_some_and(|(id, _)| *id == b.id);
 
         let mut h = 8.0 + id_g.size().y + 2.0;
-        for g in [&anchor_g, &Some(where_g.clone()), &note_g, &comments_g].into_iter().flatten() {
+        for g in [&anchor_g, &Some(where_g.clone()), &note_g].into_iter().flatten() {
             h += g.size().y + 3.0;
         }
+        let comments_top = h + 2.0;
+        let comment_hs: Vec<f32> = comment_gs.iter().map(|g| COMMENT_HEAD + g.size().y + 8.0).collect();
+        h += 2.0 + comment_hs.iter().map(|ch| ch + 3.0).sum::<f32>();
         let edit_h = if editing { 64.0 } else { 0.0 };
-        h += 6.0 + edit_h;
+        let add_h = if current { 34.0 } else { 0.0 };
+        h += 6.0 + edit_h + add_h;
         let (rect, resp) = ui.allocate_exact_size(vec2(width, h), Sense::click());
         let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-        let p = ui.painter();
+        let p = ui.painter().clone();
         if current {
             p.rect_filled(rect, 8.0, FIELD_ACTIVE);
         } else if resp.hovered() {
             p.rect_filled(rect, 8.0, FIELD_HOVER);
         }
-        p.rect_filled(Rect::from_min_size(rect.min + vec2(4.0, 8.0), vec2(3.0, rect.height() - 16.0 - edit_h)), 1.5, color);
+        p.rect_filled(Rect::from_min_size(rect.min + vec2(4.0, 8.0), vec2(3.0, rect.height() - 16.0)), 1.5, color);
         let x = rect.left() + 16.0;
         let mut y = rect.top() + 8.0;
         let line_h = id_g.size().y;
@@ -678,13 +721,65 @@ impl App {
         }
         p.galley(pos2(rect.right() - 8.0 - state_g.size().x, y + (line_h - state_g.size().y) / 2.0), state_g, color);
         y += line_h + 2.0;
-        for (g, c) in [(anchor_g, TEXT_DIM), (Some(where_g), TEXT_FAINT), (note_g, TEXT), (comments_g, TEXT_FAINT)] {
+        for (g, c) in [(anchor_g, TEXT_DIM), (Some(where_g), TEXT_FAINT), (note_g, TEXT)] {
             if let Some(g) = g {
                 let gh = g.size().y;
                 p.galley(pos2(x, y), g, c);
                 y += gh + 3.0;
             }
         }
+
+        // The comments about the beat: who, which video, frames, state, text. Click: go to it.
+        let mut y = rect.top() + comments_top;
+        let mut go_comment = None;
+        for ((c, g), ch) in comments.iter().zip(comment_gs).zip(&comment_hs) {
+            let r = Rect::from_min_size(pos2(x - 4.0, y), vec2(inner + 4.0, *ch));
+            let cr = ui.interact(r, Id::unique(("beat-comment", c.id)), Sense::click());
+            p.rect_filled(r, 6.0, if cr.hovered() { FIELD_HOVER } else { Color32::from_black_alpha(60) });
+            let head = r.top() + 4.0 + COMMENT_HEAD / 2.0 - 2.0;
+            // Who: you in the accent colour, an agent in violet with a mark.
+            let (who, who_c) = if c.mine { (tr.you.to_owned(), ACCENT) } else { (c.author.clone(), AGENT) };
+            let wg = p.layout_no_wrap(who, semibold(11.0), who_c);
+            let mark_w = if c.mine { 0.0 } else { 10.0 };
+            let pill = Rect::from_min_size(pos2(r.left() + 4.0, head - 8.0), vec2(wg.size().x + 10.0 + mark_w, 16.0));
+            p.rect_filled(pill, 8.0, who_c.gamma_multiply(0.18));
+            if !c.mine {
+                let d = pos2(pill.left() + 9.0, head);
+                p.add(egui::Shape::convex_polygon(vec![d + vec2(0.0, -3.5), d + vec2(3.5, 0.0), d + vec2(0.0, 3.5), d + vec2(-3.5, 0.0)], who_c, Stroke::NONE));
+            }
+            p.galley(pos2(pill.left() + 5.0 + mark_w, head - wg.size().y / 2.0), wg, who_c);
+            widgets::badge(&p, pos2(pill.right() + 11.0, head), 6.5, c.slot);
+            let fg = p.layout_no_wrap(format!("{}–{}", c.from, c.to), regular(11.5), TEXT_FAINT);
+            p.galley(pos2(pill.right() + 22.0, head - fg.size().y / 2.0), fg, TEXT_FAINT);
+            let sc = pos2(r.right() - 12.0, head);
+            match c.state {
+                State::Open => {
+                    p.circle_stroke(sc, 4.5, Stroke::new(1.3, TEXT_DIM));
+                }
+                State::Fixed => {
+                    p.circle_stroke(sc, 4.5, Stroke::new(1.4, ACCENT));
+                    p.circle_filled(sc, 2.2, ACCENT);
+                }
+                State::Accepted => {
+                    p.add(egui::Shape::line(vec![sc + vec2(-4.5, 0.0), sc + vec2(-1.3, 3.0), sc + vec2(4.5, -3.5)], Stroke::new(1.8, SUCCESS)));
+                }
+            }
+            p.galley(pos2(r.left() + 8.0, r.top() + 4.0 + COMMENT_HEAD), g, TEXT_DIM);
+            let tip = c.tip.clone();
+            let cr = cr.on_hover_cursor(CursorIcon::PointingHand).on_hover_ui(move |ui| {
+                ui.set_max_width(420.0);
+                ui.label(tip);
+            });
+            if cr.clicked() {
+                go_comment = Some(c.id);
+            }
+            y += ch + 3.0;
+        }
+        if let Some(id) = go_comment {
+            self.go_to_comment(id);
+            self.beats.active = Some((b.id.clone(), self.t));
+        }
+
         if editing {
             let r = Rect::from_min_size(pos2(x, y + 2.0), vec2(inner, edit_h - 8.0));
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(Layout::top_down(Align::Min)));
@@ -713,7 +808,14 @@ impl App {
                     }
                 }
             }
+            y += edit_h;
         }
+
+        // On the beat at hand: a comment in a line, on A or B.
+        if current {
+            self.quick_comment(ui, i, Rect::from_min_size(pos2(x - 4.0, y + 4.0), vec2(inner + 4.0, add_h - 6.0)));
+        }
+
         let mut tip = vec![format!("{}{} · {}", b.id, if b.kind.is_empty() { String::new() } else { format!(" · {}", b.kind) }, check_name(tr, b.state))];
         if !b.text.is_empty() {
             tip.push(b.text.clone());
@@ -725,6 +827,92 @@ impl App {
             ui.set_max_width(420.0);
             ui.label(tip.join("\n\n"));
         })
+    }
+
+    /// The field on the beat at hand: type a comment, pick A or B, Enter adds it on the beat's
+    /// frames of that video, signed as yours.
+    fn quick_comment(&mut self, ui: &mut Ui, i: usize, r: Rect) {
+        let tr = self.tr();
+        let id = self.beats.list[i].id.clone();
+        if self.beats.draft.as_ref().is_none_or(|d| d.beat != id) {
+            let slot = if self.slots[1].ready() { 1 } else { 0 };
+            self.beats.draft = Some(Draft { beat: id.clone(), text: String::new(), slot });
+        }
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(Layout::left_to_right(Align::Center)));
+        child.spacing_mut().item_spacing.x = 4.0;
+        let mut send = false;
+        let mut pick = None;
+        let slot = self.beats.draft.as_ref().map_or(1, |d| d.slot);
+        for s in 0..2 {
+            if !self.slots[s].ready() {
+                continue;
+            }
+            let (br, resp) = child.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
+            let p = child.painter();
+            if s == slot {
+                p.rect_filled(br, 6.0, SLOT_COLORS[s].gamma_multiply(0.3));
+                p.rect_stroke(br, 6.0, Stroke::new(1.0, SLOT_COLORS[s]), StrokeKind::Inside);
+            } else if resp.hovered() {
+                p.rect_filled(br, 6.0, FIELD_HOVER);
+            }
+            p.text(br.center(), egui::Align2::CENTER_CENTER, SLOT_NAMES[s], semibold(12.0), if s == slot { TEXT } else { TEXT_DIM });
+            if resp.on_hover_text(fill(tr.beat_comment_on, &[&SLOT_NAMES[s]])).on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                pick = Some(s);
+            }
+        }
+        let Some(d) = self.beats.draft.as_mut() else { return };
+        if let Some(s) = pick {
+            d.slot = s;
+        }
+        let edit = child.add(egui::TextEdit::singleline(&mut d.text).hint_text(tr.beat_quick_hint).desired_width(child.available_width()).font(regular(12.5)));
+        if edit.lost_focus() && child.input(|inp| inp.key_pressed(egui::Key::Enter)) {
+            send = true;
+        }
+        if send && !d.text.trim().is_empty() {
+            let (text, slot) = (d.text.trim().to_owned(), d.slot);
+            d.text.clear();
+            self.add_beat_comment(i, slot, &text);
+            edit.request_focus();
+        }
+    }
+
+    /// Your comment about beat `i`, as text on its frames of video `slot`.
+    fn add_beat_comment(&mut self, i: usize, slot: usize, text: &str) {
+        let Some(r) = self.beat_range(i, slot) else { return };
+        let id = self.beats.list[i].id.clone();
+        let name: String = text.lines().next().unwrap_or("").chars().take(40).collect();
+        // Under the text already shown on that video over these frames, so none covers another.
+        let aspect = self.slots[slot].info().map_or(16.0 / 9.0, |i| i.width as f32 / i.height.max(1) as f32);
+        let bottom = self
+            .layers
+            .list
+            .iter()
+            .filter(|l| l.slot == slot && l.visible && l.from <= r[1] && l.to >= r[0])
+            .flat_map(|l| l.marks.iter().filter(|m| m.tool == Tool::Text))
+            .map(|m| text_bottom(m, aspect))
+            .fold(0.0f32, f32::max);
+        let y = if bottom > 0.0 { (bottom + 0.012).min(0.9) } else { 0.06 };
+        let mark = Mark { tool: Tool::Text, points: vec![[0.04, y]], color: self.layers.color, width: 0.04, text: text.to_owned() };
+        self.add_comment_layer(slot, r[0], r[1], &id);
+        if let Some(l) = self.layers.list.last_mut() {
+            l.name = name;
+            l.marks.push(mark);
+        }
+    }
+
+    /// Goes to the first frame of comment `id` on its video and makes it the one drawn on.
+    pub(super) fn go_to_comment(&mut self, id: u64) {
+        let Some(l) = self.layers.list.iter().find(|l| l.id == id) else { return };
+        let (slot, from) = (l.slot, l.from);
+        if let Some(info) = self.slots[slot].info() {
+            let t = self.clock(slot).t_of(info.frame_time(from));
+            if self.mode == ViewMode::Single {
+                self.single = slot;
+            }
+            self.playing = false;
+            self.set_t(t);
+        }
+        self.select_layer(id);
     }
 
     /// "A 240–479 · B 1200–1500" (or where it should be on B).
@@ -786,6 +974,16 @@ impl App {
             p.galley(pos2(r.right() - fg.size().x, r.center().y - fg.size().y / 2.0), fg, TEXT_FAINT);
         }
     }
+}
+
+/// Roughly where a text comment's box ends, as a fraction of the picture's height: its lines,
+/// wrapped as they are drawn, in a picture `aspect` times as wide as it is tall.
+fn text_bottom(m: &Mark, aspect: f32) -> f32 {
+    let at = m.points.first().copied().unwrap_or([0.0, 0.0]);
+    let room = crate::layers::text_wrap(at[0], aspect, m.width);
+    let per_line = (room / (m.width * 0.52)).max(1.0);
+    let lines: f32 = m.text.lines().map(|l| (l.chars().count() as f32 / per_line).ceil().max(1.0)).sum();
+    at[1] + m.width * (lines.max(1.0) * 1.25 + 2.0 * crate::layers::TEXT_PAD[1])
 }
 
 /// "1:05.0": minutes, seconds and tenths.

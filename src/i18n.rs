@@ -406,6 +406,7 @@ strings! {
     beat_open_comment: "Comment: {}", "Комментарий: {}";
     beat_edit_note: "Note…", "Заметка…";
     beat_note_hint: "What the check found · Enter: done, Esc: cancel", "Что нашла проверка · Enter — готово, Esc — отмена";
+    beat_quick_hint: "Comment… (Enter)", "Комментарий… (Enter)";
     beats_tab_tip: "The beats of this clip: what to look for and where", "Биты этого клипа: что искать и где";
 }
 
