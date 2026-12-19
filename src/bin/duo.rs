@@ -93,7 +93,8 @@ REPLY AND CONTROL
           [--color '#rrggbb'] [--size F] [--name NAME] [--author NAME]
           [--arrow X0,Y0,X1,Y1]... [--line ...]... [--rect ...]... [--ellipse ...]...
                                  adds a comment (a layer) shown on those frames; X, Y in 0..1.
-                                 Prints its id
+                                 \n in --text starts a new line; long lines wrap at the edge
+                                 of the picture. Prints its id
   delete ID                      removes a comment
   open FILE [FILE]               opens one or two videos (A, B) or a .duo project. open (with a
                                  file or a folder) starts DuoPlayer if it is not running

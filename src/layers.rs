@@ -152,6 +152,14 @@ impl Mark {
         (self.width * height).max(3.0)
     }
 
+    /// Where a text mark's lines wrap, in pixels, for a video drawn `w` x `h`: at the right edge
+    /// of the picture (at least a third of its width away), less the box's padding. Lines typed
+    /// with Enter stay as they are.
+    pub fn wrap_px(&self, w: f32, h: f32) -> f32 {
+        let at = self.points.first().map_or(0.0, |p| p[0]);
+        text_wrap(at, w, self.font_px(h))
+    }
+
     /// The outline of the mark in pixels, for a video drawn in a `size` box at the origin.
     pub fn paths(&self, size: [f32; 2]) -> Vec<Path> {
         let px = |p: [f32; 2]| [p[0] * size[0], p[1] * size[1]];
@@ -301,6 +309,11 @@ pub fn rasterize(marks: &[&Mark], canvas: &mut [u8], canvas_w: usize, canvas_h: 
             }
         }
     }
+}
+
+/// The wrap width of a text box starting at `at` (0..1 of the width) of a picture `w` pixels wide.
+pub fn text_wrap(at: f32, w: f32, font: f32) -> f32 {
+    (((1.0 - at) * w).max(w / 3.0) - 2.0 * font * TEXT_PAD[0]).max(font * 4.0)
 }
 
 #[cfg(test)]

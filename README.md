@@ -23,7 +23,7 @@ DuoPlayer checks for new versions at startup. When there is one, an **Update** b
 - **Per-video trim and speed**: set a start and end for each video and a speed from 0.05× to 8×. The videos share one timeline, with optional looping.
 - **Frame-accurate**: step frame by frame. Scrubbing is instant in both directions because recently decoded frames are kept in memory.
 - **Overlay layers**: draw on a video with a pen, line, arrow, rectangle, ellipse or eraser, or add text comments, from a floating tool palette you can drag anywhere over the videos. Drawing supports undo and redo.
-  - Text comments: click to type, drag to move, click one to edit it. Enter finishes and Shift+Enter starts a new line.
+  - Text comments: click to type, drag to move, click one to edit it. Enter finishes and Shift+Enter starts a new line. A line too long for the picture wraps at its right edge, and a comment placed near that edge moves left to stay in the picture.
   - Each layer is shown on a range of frames of its video.
   - The layers are listed under the timeline, on the same time scale:
     - drag a range end to change it, or double-click it to type a frame;
@@ -154,7 +154,7 @@ Run `duo help` for the full list. Everything prints JSON.
 | `duo shot --video A --frame 120 --out f.png` | any frame as PNG, with or without the comments (`--layers all\|none`) |
 | `duo wait --sent` | waits until you press **Send to agent** |
 | `duo wait` | waits until the comments change |
-| `duo comment --video A --frames 40-60 --text "..." [--at X,Y] [--arrow X0,Y0,X1,Y1]` | adds a comment |
+| `duo comment --video A --frames 40-60 --text "..." [--at X,Y] [--arrow X0,Y0,X1,Y1]` | adds a comment; `\n` in the text starts a new line, and long lines wrap at the edge of the picture |
 | `duo delete ID` | removes a comment |
 | `duo fixed ID... [--note "..."]` | marks comments fixed, with a note on what changed |
 | `duo reply ID "..."`, `duo reopen ID...`, `duo accept ID...` | answers a comment; sets its status back to open, or to accepted |

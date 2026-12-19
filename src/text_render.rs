@@ -18,7 +18,7 @@ struct Sprite {
 pub struct TextRenderer {
     fonts: Fonts,
     /// Boxes by text, font size and colour: an export draws the same ones on many frames.
-    cache: HashMap<(String, u32, [u8; 4]), Sprite>,
+    cache: HashMap<(String, u32, [u8; 4], u32), Sprite>,
 }
 
 impl TextRenderer {
@@ -35,13 +35,15 @@ impl TextRenderer {
             return;
         }
         let font = mark.font_px(rh);
-        let key = (mark.text.clone(), font.to_bits(), mark.color);
+        let wrap = mark.wrap_px(rw, rh);
+        let key = (mark.text.clone(), font.to_bits(), mark.color, wrap.to_bits());
         if !self.cache.contains_key(&key) {
-            let sprite = self.render(&mark.text, font, mark.color);
+            let sprite = self.render(&mark.text, font, mark.color, wrap);
             self.cache.insert(key.clone(), sprite);
         }
         let sprite = &self.cache[&key];
-        let x0 = (rx + at[0] * rw).round() as i64;
+        // Near the right edge the box moves left to stay in the picture, as on screen.
+        let x0 = (rx + (at[0] * rw).min(rw - sprite.w as f32).max(0.0)).round() as i64;
         let y0 = (ry + at[1] * rh).round() as i64;
         // Inside the video and the canvas.
         let (cx0, cy0) = (rx.max(0.0).floor() as i64, ry.max(0.0).floor() as i64);
@@ -69,9 +71,9 @@ impl TextRenderer {
         }
     }
 
-    fn render(&mut self, text: &str, font: f32, color: [u8; 4]) -> Sprite {
+    fn render(&mut self, text: &str, font: f32, color: [u8; 4], wrap: f32) -> Sprite {
         let mut view = self.fonts.with_pixels_per_point(1.0);
-        let job = LayoutJob::simple(text.to_owned(), FontId::new(font, FontFamily::Proportional), Color32::WHITE, f32::INFINITY);
+        let job = LayoutJob::simple(text.to_owned(), FontId::new(font, FontFamily::Proportional), Color32::WHITE, wrap);
         let galley = view.layout_job(job);
         let atlas = view.image();
         let pad = [font * TEXT_PAD[0], font * TEXT_PAD[1]];

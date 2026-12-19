@@ -204,11 +204,14 @@ fn color32(c: [u8; 4]) -> Color32 {
 /// The box of a text comment on a video drawn at `rect`, and its laid-out text.
 fn text_box(p: &Painter, rect: Rect, mark: &Mark) -> (Rect, std::sync::Arc<egui::Galley>) {
     let font = mark.font_px(rect.height());
-    let g = p.layout_no_wrap(mark.text.clone(), regular(font), color32(mark.color));
+    let g = p.layout(mark.text.clone(), regular(font), color32(mark.color), mark.wrap_px(rect.width(), rect.height()));
     let at = mark.points.first().copied().unwrap_or([0.0, 0.0]);
-    let min = rect.min + vec2(at[0] * rect.width(), at[1] * rect.height());
     let pad = vec2(font * TEXT_PAD[0], font * TEXT_PAD[1]);
-    (Rect::from_min_size(min, g.size() + 2.0 * pad), g)
+    let size = g.size() + 2.0 * pad;
+    // Near the right edge the box moves left to stay in the picture.
+    let x = (at[0] * rect.width()).min(rect.width() - size.x).max(0.0);
+    let min = rect.min + vec2(x, at[1] * rect.height());
+    (Rect::from_min_size(min, size), g)
 }
 
 /// `p` mirrored left to right inside `rect`: from the screen of a mirrored view to the frame,
@@ -590,7 +593,13 @@ impl App {
         let e = self.layers.text_edit.as_mut().unwrap();
         let font = e.width * rect.height();
         let pad = vec2(font * TEXT_PAD[0], font * TEXT_PAD[1]);
-        let pos = rect.min + vec2(e.pos[0] * rect.width(), e.pos[1] * rect.height());
+        // As the comment will be drawn: moved left when it would run past the right edge.
+        let box_w = {
+            let wrap = crate::layers::text_wrap(e.pos[0], rect.width(), font);
+            ctx.fonts_mut(|f| f.layout(e.text.clone(), regular(font), TEXT, wrap)).size().x + font * 0.8 + 2.0 * pad.x
+        };
+        let x = (e.pos[0] * rect.width()).min(rect.width() - box_w).max(0.0);
+        let pos = rect.min + vec2(x, e.pos[1] * rect.height());
         // Mirrored view: the box grows to the left from the mirrored corner, as it is drawn.
         let (pos, pivot) = if self.view.look.flip { (mirror(rect, pos), egui::Align2::RIGHT_TOP) } else { (pos, egui::Align2::LEFT_TOP) };
         egui::Area::new(Id::unique("text-comment-edit")).fixed_pos(pos).pivot(pivot).order(egui::Order::Foreground).show(ctx, |ui| {
@@ -600,14 +609,15 @@ impl App {
                 commit = true;
             }
             cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
-            // As wide as the text and a bit for the caret: no wrapping, lines end where typed.
+            // As wide as the text and a bit for the caret, wrapping where the comment will.
             let margin = Margin::symmetric(pad.x.round().clamp(0.0, 120.0) as i8, pad.y.round().clamp(0.0, 120.0) as i8);
-            let text_w = ui.painter().layout_no_wrap(e.text.clone(), regular(font), TEXT).size().x;
-            let width = text_w + font * 0.8 + margin.sum().x;
+            let wrap = crate::layers::text_wrap(e.pos[0], rect.width(), font);
+            let text_w = ui.painter().layout(e.text.clone(), regular(font), TEXT, wrap).size().x;
+            let width = text_w.min(wrap) + font * 0.8 + margin.sum().x;
             ui.set_max_width(width);
             let color = color32(e.color);
             let mut layouter = |ui: &Ui, text: &dyn egui::TextBuffer, _wrap: f32| {
-                ui.painter().layout_job(egui::text::LayoutJob::simple(text.as_str().to_owned(), regular(font), color, f32::INFINITY))
+                ui.painter().layout_job(egui::text::LayoutJob::simple(text.as_str().to_owned(), regular(font), color, wrap))
             };
             let bg = ui.painter().add(Shape::Noop);
             let resp = ui.add(
