@@ -827,7 +827,10 @@ impl MfSource {
     fn seek(&mut self, t: f64) -> windows::core::Result<()> {
         self.pending = None;
         let hns = ((t.max(0.0) + self.shift) * HNS) as i64;
-        unsafe { self.reader.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(hns)) }
+        let set = |hns: i64| unsafe { self.reader.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(hns)) };
+        // With the shift the last frames lie past the duration Media Foundation knows, which
+        // refuses them: seek a second earlier and read through.
+        set(hns).or_else(|e| if hns > 0 { set((hns - HNS as i64).max(0)) } else { Err(e) })
     }
 
     /// Decodes the next sample. `frame_dur` is used when the sample carries no duration.
@@ -958,6 +961,9 @@ fn run(source: &MediaSource, shared: &Shared, ctx: &egui::Context) -> windows::c
 
     // The next frame read is the first after seeking to `target`.
     let mut fresh: Option<f64> = None;
+    // The time last seeked to: the reader comes from the keyframe before it, however far back
+    // that is, and is read through up to it rather than seeked again.
+    let mut seeked: Option<f64> = None;
     let mut eof = false;
     let mut errors = 0;
 
@@ -989,7 +995,8 @@ fn run(source: &MediaSource, shared: &Shared, ctx: &egui::Context) -> windows::c
         // A frame of a sequence is as quick to reach by seeking: never decode the ones between.
         let through = if src.cheap_seek() { frame_dur * 0.5 } else { DECODE_THROUGH };
         let ahead = read_end.filter(|_| !eof).is_some_and(|e| need >= e - frame_dur * 0.5 && need < e + through);
-        if !ahead {
+        let on_the_way = !eof && seeked.is_some_and(|s| (s - need).abs() < EPS) && read_end.is_some_and(|e| need >= e - frame_dur * 0.5);
+        if !ahead && !on_the_way {
             dlog!("dec seek {need:.4} (reader at {read_end:?}, eof {eof})");
             if let Err(e) = src.seek(need) {
                 errors += 1;
@@ -1000,6 +1007,7 @@ fn run(source: &MediaSource, shared: &Shared, ctx: &egui::Context) -> windows::c
                 continue;
             }
             shared.lock().seeks += 1;
+            seeked = Some(need);
             read_end = None;
             fresh = Some(need);
             last_read = None;
@@ -1060,6 +1068,10 @@ fn run(source: &MediaSource, shared: &Shared, ctx: &egui::Context) -> windows::c
         }
         last_read = Some(sample.pts);
         read_end = Some(sample.pts + sample.dur);
+        // On the way from a keyframe far back only the last frames before the target are kept.
+        if seeked.is_some_and(|s| (s - need).abs() < EPS) && sample.pts + sample.dur < need - DECODE_THROUGH {
+            continue;
+        }
 
         if shared.lock().cache.contains(sample.pts) {
             continue;
@@ -1185,6 +1197,37 @@ mod tests {
         src.seek(0.5).unwrap();
         let Read::Frame(s) = src.read(info.frame_dur()).unwrap() else { panic!("nothing after seeking") };
         assert!(s.pts <= 0.5 + EPS, "seeked to {}", s.pts);
+    }
+
+    /// Seeks near the end after reading a while, the way a jump to a late beat does.
+    /// Run with DUO_TEST_END_FILE=clip.mp4.
+    #[test]
+    fn seek_near_the_end() {
+        let Ok(path) = std::env::var("DUO_TEST_END_FILE") else {
+            eprintln!("DUO_TEST_END_FILE not set, skipping");
+            return;
+        };
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let _ = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
+        }
+        let (mut src, info) = unsafe { Source::open(&MediaSource::File(PathBuf::from(&path))).unwrap() };
+        println!("duration {:.4}, shift {:.4}", info.duration, if let Source::Mf(m) = &src { m.shift } else { 0.0 });
+        src.seek(info.duration / 4.0).unwrap();
+        for _ in 0..200 {
+            let _ = src.read(info.frame_dur());
+        }
+        for t in [info.duration - info.frame_dur(), info.duration - 0.5, info.duration - 2.0, info.duration / 2.0] {
+            let r = src.seek(t);
+            let got = match src.read(info.frame_dur()) {
+                Ok(Read::Frame(s)) => format!("frame at {:.4}", s.pts),
+                Ok(Read::End) => "end".into(),
+                Ok(Read::Again) => "again".into(),
+                Err(e) => format!("read error {e}"),
+            };
+            println!("seek {t:.4}: {r:?}, {got}");
+            assert!(r.is_ok() && got.starts_with("frame"), "seek to {t}: {r:?}, {got}");
+        }
     }
 
     /// Drags the playhead from the end to the start in 1.5 s (60 updates/s), like a user
