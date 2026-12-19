@@ -326,6 +326,8 @@ enum Action {
     /// The beat before (-1) or after (1).
     Beat(i32),
     BeatSync,
+    /// The comparison beat by beat on or off.
+    Compare,
 }
 
 impl App {
@@ -560,6 +562,10 @@ impl App {
 
     /// One frame of the video with the shortest frame on the timeline.
     fn frame_step(&self) -> f64 {
+        // Comparing, A plays at its pace and B at many: a frame of A.
+        if self.compare_cut().is_some() {
+            return self.slots[0].frame_dur().min(1.0);
+        }
         self.slots
             .iter()
             .filter(|s| s.ready())
@@ -624,6 +630,7 @@ impl App {
             }
             Action::Beat(d) => self.step_beat(d),
             Action::BeatSync => self.toggle_beat_sync(),
+            Action::Compare => self.set_compare(None),
         }
     }
 
@@ -723,6 +730,9 @@ impl App {
             }
             if beats && i.consume_key(shift, Key::S) {
                 actions.push(Action::BeatSync);
+            }
+            if beats && i.consume_key(none, Key::C) {
+                actions.push(Action::Compare);
             }
             if i.consume_key(none, Key::S) {
                 actions.push(Action::Swap);
@@ -853,7 +863,7 @@ impl App {
             self.t += dt;
             let total = self.total();
             if self.t >= total {
-                if self.looping && total > 0.0 {
+                if (self.looping || self.beats.compare.solo.is_some()) && total > 0.0 {
                     self.t = 0.0;
                 } else {
                     self.t = total;
@@ -912,6 +922,7 @@ impl App {
         data.shown = self.shown;
         data.beats = self.beats.list.clone();
         data.beat_sync = self.beats.sync;
+        data.compare = self.beats.compare.clone();
         data
     }
 
@@ -965,6 +976,7 @@ impl App {
         self.wipe = d.wipe.clamp(0.0, 1.0);
         self.beats.list = d.beats;
         self.beats.sync = d.beat_sync;
+        self.beats.compare = d.compare.clone();
         for (i, (data, source)) in d.slots.into_iter().zip(sources).enumerate() {
             let (Some(data), Some(source)) = (data, source) else { continue };
             self.open_slot(i, data, source, ctx);
@@ -1911,6 +1923,7 @@ impl App {
                 self.paint_layers(ui, r, i, clips[i]);
             }
         }
+        self.compare_overlay(ui, rects, area);
         self.layers.video_rects = rects;
         self.layers.video_clips = [0, 1].map(|i| rects[i].map(|_| clips[i]));
         self.zoom_pan(ui, area, rects, clips);
@@ -2118,8 +2131,8 @@ impl App {
         // Zoomed in: on the part shown.
         let r = r.intersect(area);
         let p = ui.painter_at(area);
-        let speed = ((slot.speed - 1.0).abs() > 1e-9)
-            .then(|| p.layout_no_wrap(fmt_speed(slot.speed), semibold(12.5), SLOT_COLORS[idx]));
+        let tag = self.compare_tag(idx).or_else(|| ((slot.speed - 1.0).abs() > 1e-9).then(|| fmt_speed(slot.speed)));
+        let speed = tag.map(|t| p.layout_no_wrap(t, semibold(12.5), SLOT_COLORS[idx]));
         let speed_w = speed.as_ref().map_or(0.0, |g| g.size().x + 8.0);
         let share = if self.mode == ViewMode::Overlay { 0.45 } else { 0.9 };
         let max_w = (r.width() * share).max(90.0);

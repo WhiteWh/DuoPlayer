@@ -11,6 +11,7 @@ use super::{After, App, is_project};
 use crate::theme::SLOT_NAMES;
 use crate::api::{Command, NewComment, NewMark, SharedFolder, SharedItem, comments_json, source_json, versions_json};
 use crate::beats::{self, Beat};
+use crate::compare::Gaps;
 use crate::workspace::Status;
 use crate::decoder::MediaSource;
 use crate::export::Input;
@@ -154,6 +155,7 @@ impl App {
     /// Status, videos and comments, as agents read them.
     fn api_state(&self) -> Value {
         let data = self.project_data();
+        let cut = self.compare_cut();
         let videos: Vec<Value> = (0..2)
             .map(|i| {
                 let s = &self.slots[i];
@@ -184,7 +186,11 @@ impl App {
                     // Where this video is, in its own seconds: with beat sync A's time is not the timeline's.
                     let (media, still) = self.slot_media(i, self.t);
                     o.insert("time".into(), ((media * 1000.0).round() / 1000.0).into());
-                    if i == 0 && still && self.beat_sync().is_some() && self.t < self.total() {
+                    let waits = match &cut {
+                        Some(c) => c.waits(i, self.t),
+                        None => i == 0 && still && self.beat_sync().is_some() && self.t < self.total(),
+                    };
+                    if waits {
                         o.insert("waiting".into(), true.into());
                     }
                 }
@@ -209,6 +215,7 @@ impl App {
             "comments": comments,
             "beat_sync": self.beats.sync,
             "beat_sync_active": self.beat_sync().is_some(),
+            "compare": self.compare_json(),
         })
     }
 
@@ -398,8 +405,107 @@ impl App {
                 self.beats.sync = on.unwrap_or(!self.beats.sync);
                 let _ = reply.send(self.beats.sync);
             }
+            Command::Compare(body, reply) => {
+                let _ = reply.send(self.api_compare(&body));
+            }
         }
         ctx.request_repaint();
+    }
+
+    /// The comparison beat by beat, as the API shows it.
+    fn compare_json(&self) -> Value {
+        let s = &self.beats.compare;
+        let mut v = json!({
+            "on": s.on,
+            "gaps": s.gaps.name(),
+            "cap": s.cap,
+            "problems": s.problems,
+            "beats": s.beats,
+            "beat": s.solo,
+        });
+        let Some(cut) = self.compare_cut() else {
+            v["active"] = false.into();
+            if s.on {
+                v["why"] = if self.mode == ViewMode::Single { "the single view shows one video" } else { "no beat to compare: beats need their frames on A, and both videos must be open" }.into();
+            }
+            return v;
+        };
+        let id = |i: Option<usize>| i.and_then(|i| self.beats.list.get(i)).map(|b| b.id.clone());
+        let k = cut.at(self.t);
+        let p = &cut.pieces[k];
+        let r3 = |x: f64| (x * 1000.0).round() / 1000.0;
+        let waiting: Vec<&str> = [0, 1].into_iter().filter(|&i| cut.waits(i, self.t)).map(|i| SLOT_NAMES[i]).collect();
+        v["active"] = true.into();
+        v["length"] = r3(cut.total()).into();
+        v["shown"] = cut.pieces.iter().filter_map(|p| id(p.beat)).collect::<Vec<_>>().into();
+        v["piece"] = json!({
+            "index": k,
+            "of": cut.pieces.len(),
+            "beat": id(p.beat),
+            "kind": if p.beat.is_some() { "beat" } else { "gap" },
+            "expected_on_b": p.expected,
+            "start": r3(p.t0),
+            "length": r3(p.dur),
+            "a": p.range[0].map(r3),
+            "b": p.range[1].map(r3),
+            "speed": p.speed.map(|x| (x * 100.0).round() / 100.0),
+            "waiting": waiting,
+        });
+        v
+    }
+
+    /// Changes the comparison as `POST /v1/compare` asks.
+    fn api_compare(&mut self, b: &Value) -> Result<Value, String> {
+        let mut s = self.beats.compare.clone();
+        let known = |id: &str| crate::beats::find(&self.beats.list, id).map(|i| self.beats.list[i].id.clone()).ok_or(format!("no beat {id:?}: see GET /v1/beats"));
+        if let Some(g) = b.get("gaps").filter(|v| !v.is_null()) {
+            s.gaps = g.as_str().and_then(Gaps::parse).ok_or("gaps: fit, cut or keep")?;
+        }
+        if let Some(c) = b.get("cap").filter(|v| !v.is_null()) {
+            s.cap = c.as_f64().filter(|c| (1.0..=16.0).contains(c)).ok_or("cap: how much faster B may play, 1 to 16 (2, 4, 8)")?;
+        }
+        if let Some(p) = b.get("problems").filter(|v| !v.is_null()) {
+            s.problems = p.as_bool().ok_or("problems: true or false")?;
+            s.solo = None;
+        }
+        match b.get("beats") {
+            None => {}
+            Some(Value::Null) => s.beats.clear(),
+            Some(Value::Array(a)) => {
+                s.beats = a.iter().map(|v| v.as_str().ok_or("beats: a list of beat ids".to_owned()).and_then(known)).collect::<Result<_, _>>()?;
+                s.solo = None;
+            }
+            Some(Value::String(t)) => {
+                s.beats = t.split(',').map(str::trim).filter(|t| !t.is_empty()).map(known).collect::<Result<_, _>>()?;
+                s.solo = None;
+            }
+            Some(_) => return Err("beats: a list of beat ids".into()),
+        }
+        let solo = match b.get("beat") {
+            Some(Value::String(id)) if !id.trim().is_empty() => Some(known(id)?),
+            Some(Value::String(_) | Value::Null) => {
+                s.solo = None;
+                None
+            }
+            Some(_) => return Err("beat: a beat id".into()),
+            None => None,
+        };
+        s.on = match b.get("on") {
+            None | Some(Value::Null) => true,
+            Some(v) => v.as_bool().ok_or("on: true or false")?,
+        };
+        if !s.on {
+            s.solo = None;
+        }
+        match solo.filter(|_| s.on) {
+            Some(id) => {
+                let i = crate::beats::find(&self.beats.list, &id).unwrap_or(0);
+                self.beats.compare = s;
+                self.compare_beat(i);
+            }
+            None => self.set_compare(Some(s)),
+        }
+        Ok(self.compare_json())
     }
 
     /// The beats of the clip on screen, or of clip `item` of the review folder.

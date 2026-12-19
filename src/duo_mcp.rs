@@ -26,7 +26,8 @@ reopens. Points are fractions of the frame: [0,0] top left, [1,1] bottom right. 
 QA of a recording against a reference: beats are the events video A (the reference) must show, in order; import_beats \
 puts them on A from a list of events, get_beats lists them with where each one should be on B (b_expected), seek or \
 get_shot with beat shows it, set_beat records where it is on B (a range with slack) and whether it is ok, lost or \
-broken; add_comment with beat explains a problem on either video.";
+broken; add_comment with beat explains a problem on either video; beat_compare shows the person the diff beat by \
+beat (each beat starting together on A and B, B fitted to A's pace, a lost beat outlined where it should be).";
 
 type Out = Arc<Mutex<std::io::Stdout>>;
 
@@ -281,6 +282,12 @@ fn call(conn: &Conn, name: &str, args: &Value, author: &str) -> Result<Vec<Value
             Ok(text(&post(conn, &format!("/v1/beats/{}", enc(id)), &body)?))
         }
         "beat_sync" => Ok(text(&post(conn, "/v1/beats/sync", &pick(args, &["on"]))?)),
+        "beat_compare" => {
+            // Here null means "none": all beats again.
+            let body: serde_json::Map<String, Value> =
+                ["on", "gaps", "cap", "problems", "beats", "beat"].iter().filter_map(|k| args.get(*k).map(|v| ((*k).to_owned(), v.clone()))).collect();
+            Ok(text(&post(conn, "/v1/compare", &Value::Object(body))?))
+        }
         other => Err(format!("unknown tool {other}")),
     }
 }
@@ -477,6 +484,21 @@ fn tools() -> Vec<Value> {
             "Turns on (or off) playing B with A following it beat by beat: every beat found on both starts at the same moment on both sides.",
             json!({ "on": { "type": "boolean" } }),
             &["on"],
+            &rw,
+        ),
+        tool(
+            "beat_compare",
+            "Compare beat by beat",
+            "Shows the person a diff of A and B beat by beat: each beat starts together on both; A (the reference) at its pace, B sped up or slowed down to take as long, up to cap. Between beats B fits A (gaps fit), is cut out (cut) or plays at 1x (keep). A beat not found on B is shown where it should be, outlined in red. problems: only lost and broken beats with their neighbours; beat: that one over and over; on false: back to the plain timeline. Replies with the piece at the playhead.",
+            json!({
+                "on": { "type": "boolean", "description": "Default true" },
+                "gaps": { "type": "string", "enum": ["fit", "cut", "keep"] },
+                "cap": { "type": "number", "description": "How much faster (and, one over it, slower) B may play: 2, 4 (default) or 8" },
+                "problems": { "type": "boolean", "description": "Only lost and broken beats, each with the beats around it" },
+                "beats": { "type": "array", "items": { "type": "string" }, "description": "Only these beats; null: all" },
+                "beat": { "type": "string", "description": "One beat over and over, with a second around it; null: all" }
+            }),
+            &[],
             &rw,
         ),
     ]

@@ -129,6 +129,9 @@ pub struct ProjectData {
     /// B leads and A follows it beat by beat.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub beat_sync: bool,
+    /// The comparison beat by beat (see `crate::compare`).
+    #[serde(default, skip_serializing_if = "crate::compare::Settings::is_off")]
+    pub compare: crate::compare::Settings,
 }
 
 fn is_zero(v: &usize) -> bool {
@@ -164,6 +167,7 @@ impl ProjectData {
             shown: [None, None],
             beats: Vec::new(),
             beat_sync: false,
+            compare: Default::default(),
         }
     }
 

@@ -137,6 +137,8 @@ pub enum Command {
     SeekBeat { id: String, video: Option<usize>, reply: Sender<Result<(), String>> },
     /// Sync by beats on, off, or the other way (None); replies with the new state.
     BeatSync(Option<bool>, Sender<bool>),
+    /// The comparison beat by beat: what to change (see `POST /v1/compare`); replies with it.
+    Compare(Value, Sender<Result<Value, String>>),
 }
 
 /// A clip of the review folder, as the API sees it.
@@ -741,6 +743,16 @@ impl Server {
                     Err(_) => Response::error(503, "the app did not answer"),
                 }
             }
+            ("GET", "/v1/compare") => Response::json(200, &self.lock().state["compare"]),
+            ("POST", "/v1/compare") => {
+                let (tx, rx) = channel();
+                self.send(Command::Compare(body, tx));
+                match rx.recv_timeout(Duration::from_secs(5)) {
+                    Ok(Ok(v)) => Response::json(200, &v),
+                    Ok(Err(e)) => Response::error(400, e),
+                    Err(_) => Response::error(503, "the app did not answer"),
+                }
+            }
             ("POST", p) if p.starts_with("/v1/beats/") => {
                 let id = unescape(&p["/v1/beats/".len()..]);
                 let item = body["item"].as_u64();
@@ -1336,6 +1348,8 @@ fn endpoints() -> Value {
             "POST /v1/beats": "{beats: [...] | events: {marks: [...]}, replace, item}: import beats: id, t_s: [from, to] seconds or frames: [from, to] on A, anchor or text, kind. Again: text and frames on A change, what the checks found stays",
             "POST /v1/beats/ID": "{frames: [from, to] | time: [from, to] | frames: null, state: ok|lost|broken|pending, note, author, item}: where the beat is on B (null: not there) and what the check found",
             "POST /v1/beats/sync": "{on: true|false}: B plays, A follows it beat by beat (each beat found on both starts together)",
+            "GET /v1/compare": "the comparison beat by beat: on, gaps, cap, problems, beats, beat (one on its own), and while it shows: the piece at the playhead (beat, speed of A and B, who waits)",
+            "POST /v1/compare": "{on, gaps: fit|cut|keep, cap: 2|4|8, problems, beats: [IDs] (none: all), beat: ID (that one over and over; null: all)}: compare beat by beat: each beat starts together on A and B, A at its pace, B sped up or slowed down to take as long (up to cap); a beat not found on B is shown where it should be, outlined",
             "POST /v1/seek {beat: ID, video}": "go to a beat (with the sync on, both videos show it)",
             "POST /v1/comments": "add a comment: {video, frames:[from,to] | frame, text, at:[x,y], color:'#rrggbb', size, name, marks:[{type, points, color, width, text}]}",
             "DELETE /v1/comments/ID": "remove a comment",

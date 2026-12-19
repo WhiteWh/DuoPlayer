@@ -75,6 +75,15 @@ of its own; one clip per recording: duo add REFERENCE.mp4 RUN.mp4)
                                  M:SS) and what the check found
   beats sync on|off              B plays, A follows it beat by beat: each beat found on both
                                  starts together on both sides (no argument: the other way)
+  beats compare [on|off] [--gaps fit|cut|keep] [--cap 2|4|8] [--problems | --all]
+                [--beats E1,E5] [--beat ID]
+                                 compare beat by beat, to show a diff: each beat starts together
+                                 on A and B; A at its pace, B sped up or slowed down to take as
+                                 long (up to --cap, 4x); between beats B fits A (fit), is cut
+                                 out (cut) or plays at 1x (keep). A beat not found on B: shown
+                                 where it should be, outlined in red. --problems: only lost and
+                                 broken beats, with their neighbours; --beat: that one over and
+                                 over. No argument: how it stands (piece at the playhead, speeds)
   beats --report md [--out FILE.md] [--height H] [--item N]
                                  a report: what is lost or broken (with a PNG of A | B for each
                                  into img/ next to FILE.md), then every beat. No --out: printed
@@ -898,6 +907,42 @@ fn beats_cmd(conn: &Conn, args: &mut Args) {
                 body["item"] = i.into();
             }
             print(&conn.json("POST", "/v1/beats", Some(&body)));
+        }
+        Some("compare") => {
+            args.0.remove(0);
+            let mut body = json!({});
+            if let Some(g) = args.opt("--gaps") {
+                body["gaps"] = g.into();
+            }
+            if let Some(c) = args.num::<f64>("--cap") {
+                body["cap"] = c.into();
+            }
+            if args.flag("--problems") {
+                body["problems"] = true.into();
+            }
+            if args.flag("--all") {
+                body["problems"] = false.into();
+                body["beats"] = Value::Null;
+                body["beat"] = Value::Null;
+            }
+            if let Some(b) = args.opt("--beats") {
+                body["beats"] = b.into();
+            }
+            if let Some(b) = args.opt("--beat") {
+                body["beat"] = b.into();
+            }
+            let rest = args.rest();
+            match rest.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+                [] => {}
+                ["on"] => body["on"] = true.into(),
+                ["off"] => body["on"] = false.into(),
+                _ => fail(1, "duo beats compare [on|off] [--gaps fit|cut|keep] [--cap N] [--problems | --all] [--beats IDS] [--beat ID]"),
+            }
+            if body.as_object().is_some_and(|o| o.is_empty()) {
+                print(&conn.json("GET", "/v1/compare", None));
+            } else {
+                print(&conn.json("POST", "/v1/compare", Some(&body)));
+            }
         }
         Some("sync") => {
             args.0.remove(0);

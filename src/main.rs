@@ -22,6 +22,7 @@ mod api;
 mod app;
 mod audio;
 mod beats;
+mod compare;
 mod decoder;
 mod export;
 mod i18n;

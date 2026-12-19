@@ -6,6 +6,7 @@ use eframe::egui::{self, Align, Color32, CursorIcon, Id, Label, Layout, Rect, Ri
 
 use super::App;
 use crate::beats::{self, Beat, Check, Sync};
+use crate::compare::{Cut, Gaps, Settings};
 use crate::i18n::{Tr, fill};
 use crate::layers::{Layer, Mark, State, Tool};
 use crate::project::ViewMode;
@@ -25,6 +26,8 @@ pub struct BeatsState {
     pub list: Vec<Beat>,
     /// B leads and A follows it beat by beat.
     pub sync: bool,
+    /// The comparison beat by beat (see `crate::compare`).
+    pub compare: crate::compare::Settings,
     /// The beat last gone to, and the playhead then: it stays the beat at hand until the
     /// playhead moves.
     pub active: Option<(String, f64)>,
@@ -115,22 +118,33 @@ pub fn check_name(tr: &Tr, c: Check) -> &'static str {
 pub(super) struct Clock {
     start: f64,
     speed: f64,
-    /// A following B: the sync, B's start and speed.
-    follows: Option<(Sync, f64, f64)>,
+    map: Map,
     /// Where the video ends on the timeline.
     pub(super) len: f64,
 }
 
+#[derive(Clone)]
+enum Map {
+    /// From its start at its speed.
+    Linear,
+    /// A following B: the sync, B's start and speed.
+    Follows(Sync, f64, f64),
+    /// The comparison beat by beat, and which video.
+    Cut(std::rc::Rc<Cut>, usize),
+}
+
 impl Clock {
+    /// Whether the video's time is not simply its start plus the timeline's time.
     pub(super) fn synced(&self) -> bool {
-        self.follows.is_some()
+        !matches!(self.map, Map::Linear)
     }
 
     /// Timeline time of media time `m`.
     pub(super) fn t_of(&self, m: f64) -> f64 {
-        match &self.follows {
-            Some((s, bs, bv)) => (s.b_at(m) - bs) / bv,
-            None => (m - self.start) / self.speed,
+        match &self.map {
+            Map::Follows(s, bs, bv) => (s.b_at(m) - bs) / bv,
+            Map::Cut(c, slot) => c.t_of(*slot, m),
+            Map::Linear => (m - self.start) / self.speed,
         }
     }
 
@@ -141,9 +155,10 @@ impl Clock {
 
     /// Media time at timeline time `t`, which may lie off the timeline.
     pub(super) fn media_raw(&self, t: f64) -> f64 {
-        match &self.follows {
-            Some((s, bs, bv)) => s.a_at(bs + t * bv).0,
-            None => self.start + t * self.speed,
+        match &self.map {
+            Map::Follows(s, bs, bv) => s.a_at(bs + t * bv).0,
+            Map::Cut(c, slot) => c.media(*slot, t).0,
+            Map::Linear => self.start + t * self.speed,
         }
     }
 }
@@ -151,18 +166,35 @@ impl Clock {
 impl App {
     /// A following B beat by beat, when the sync is on and a beat is found on both.
     pub(super) fn beat_sync(&self) -> Option<Sync> {
-        if !self.beats.sync || self.mode == ViewMode::Single {
+        if !self.beats.sync || self.mode == ViewMode::Single || self.beats.compare.on {
             return None;
         }
         let (a, b) = (&self.slots[0], &self.slots[1]);
         Sync::new(&self.beats.list, a.info()?, b.info()?, (a.start, a.end), b.start)
     }
 
+    /// The comparison beat by beat, when it is on and there is a beat to show.
+    pub(super) fn compare_cut(&self) -> Option<Cut> {
+        let s = &self.beats.compare;
+        if !s.on || self.mode == ViewMode::Single {
+            return None;
+        }
+        let (a, b) = (&self.slots[0], &self.slots[1]);
+        Cut::new(&self.beats.list, [a.info()?, b.info()?], [[a.start, a.end], [b.start, b.end]], s)
+    }
+
     pub(super) fn clock(&self, i: usize) -> Clock {
         let s = &self.slots[i];
-        let follows = if i == 0 { self.beat_sync().map(|sync| (sync, self.slots[1].start, self.slots[1].speed)) } else { None };
-        let mut c = Clock { start: s.start, speed: s.speed, follows, len: s.length() };
-        if c.follows.is_some() {
+        if let Some(cut) = self.compare_cut() {
+            let len = cut.total();
+            return Clock { start: s.start, speed: s.speed, map: Map::Cut(std::rc::Rc::new(cut), i), len };
+        }
+        let map = match self.beat_sync() {
+            Some(sync) if i == 0 => Map::Follows(sync, self.slots[1].start, self.slots[1].speed),
+            _ => Map::Linear,
+        };
+        let mut c = Clock { start: s.start, speed: s.speed, map, len: s.length() };
+        if c.synced() {
             c.len = c.t_of(s.end).max(0.0);
         }
         c
@@ -171,6 +203,9 @@ impl App {
     /// Media time of video `i` at timeline time `t`, and whether it stands still there (at its
     /// end, or A waiting for B to reach the next beat).
     pub(super) fn slot_media(&self, i: usize, t: f64) -> (f64, bool) {
+        if let Some(cut) = self.compare_cut() {
+            return cut.media(i, t.max(0.0));
+        }
         if i == 0 {
             if let Some(sync) = self.beat_sync() {
                 let b = &self.slots[1];
@@ -183,6 +218,9 @@ impl App {
 
     /// The length of the timeline while A follows B.
     pub(super) fn synced_total(&self) -> Option<f64> {
+        if let Some(cut) = self.compare_cut() {
+            return Some(cut.total());
+        }
         let sync = self.beat_sync()?;
         let b = &self.slots[1];
         Some(b.length().max((sync.b_end() - b.start) / b.speed))
@@ -204,6 +242,9 @@ impl App {
 
     /// Where beat `i` starts on the timeline.
     fn beat_t(&self, i: usize) -> Option<f64> {
+        if let Some(cut) = self.compare_cut() {
+            return cut.pieces.iter().find(|p| p.beat == Some(i)).map(|p| p.t0);
+        }
         let slot = self.beat_slot(i, None);
         let r = self.beat_range(i, slot)?;
         let info = self.slots[slot].info()?;
@@ -221,7 +262,9 @@ impl App {
             self.single = slot;
         }
         self.playing = false;
-        let t = self.clock(slot).t_of(media);
+        // Comparing: the beat's piece, where it starts on both.
+        let piece = self.compare_cut().and_then(|c| c.pieces.iter().find(|p| p.beat == Some(i)).map(|p| p.t0));
+        let t = piece.unwrap_or_else(|| self.clock(slot).t_of(media));
         self.set_t(t);
         self.beats.active = Some((id, self.t));
     }
@@ -230,6 +273,9 @@ impl App {
     /// under the playhead (on B first).
     pub(super) fn current_beat(&self) -> Option<usize> {
         let pinned = self.beats.active.as_ref().filter(|(_, t)| (t - self.t).abs() < 1e-6).and_then(|(id, _)| beats::find(&self.beats.list, id));
+        if let Some(cut) = self.compare_cut() {
+            return pinned.or(cut.pieces[cut.at(self.t)].beat);
+        }
         pinned.or_else(|| {
             [1, 0].into_iter().filter(|&s| self.in_use(s)).find_map(|s| {
                 let f = self.slots[s].frame_no()?;
@@ -257,6 +303,151 @@ impl App {
             }
         };
         self.go_to_beat(i, None);
+    }
+
+    /// Changes the comparison (None: on or off), keeping the moment shown on B (on A without B).
+    pub(super) fn set_compare(&mut self, new: Option<Settings>) {
+        let slot = if self.slots[1].ready() { 1 } else { 0 };
+        let m = self.slot_media(slot, self.t).0;
+        let s = new.unwrap_or_else(|| {
+            let mut s = self.beats.compare.clone();
+            s.on = !s.on;
+            if !s.on {
+                s.solo = None;
+            }
+            s
+        });
+        if s.on && self.mode == ViewMode::Single {
+            self.mode = ViewMode::SideBySide;
+        }
+        self.beats.compare = s;
+        let t = self.clock(slot).t_of(m);
+        self.set_t(t);
+        self.last_tick = None;
+    }
+
+    /// Beat `i` on A and B, over and over, from the start.
+    pub(super) fn compare_beat(&mut self, i: usize) {
+        let Some(id) = self.beats.list.get(i).map(|b| b.id.clone()) else { return };
+        if self.mode == ViewMode::Single {
+            self.mode = ViewMode::SideBySide;
+        }
+        self.beats.compare = Settings { on: true, solo: Some(id), ..self.beats.compare.clone() };
+        self.set_t(0.0);
+        self.playing = self.compare_cut().is_some();
+        self.last_tick = None;
+    }
+
+    /// The comparison switch and its settings, in the row under the beats.
+    fn compare_controls(&mut self, ui: &mut Ui) {
+        let tr = self.tr();
+        let s = self.beats.compare.clone();
+        let works = s.on && self.compare_cut().is_some();
+        let resp = widgets::icon_button(ui, Icon::Chevron, 22.0, tr.compare_options);
+        egui::Popup::menu(&resp).width(300.0).show(|ui| self.compare_menu(ui));
+        let label = match &s.solo {
+            Some(id) if s.on => fill(tr.compare_solo, &[id]),
+            _ => tr.compare.to_owned(),
+        };
+        let chip = check_chip(ui, &label, s.on, if works { ACCENT } else { TEXT_FAINT });
+        let tip = if s.on && !works { format!("{}\n\n{}", tr.compare_tip, tr.compare_none) } else { tr.compare_tip.to_owned() };
+        if chip.on_hover_text(tip).clicked() {
+            self.set_compare(None);
+        }
+    }
+
+    fn compare_menu(&mut self, ui: &mut Ui) {
+        let tr = self.tr();
+        let old = self.beats.compare.clone();
+        let mut s = old.clone();
+        if widgets::menu_item(ui, None, tr.compare, "C", s.on).clicked() {
+            self.set_compare(None);
+            return;
+        }
+        ui.separator();
+        ui.label(RichText::new(tr.compare_gaps).font(regular(12.0)).color(TEXT_FAINT));
+        for (g, name) in [(Gaps::Fit, tr.compare_gaps_fit), (Gaps::Cut, tr.compare_gaps_cut), (Gaps::Keep, tr.compare_gaps_keep)] {
+            if widgets::menu_item(ui, None, name, "", s.gaps == g).clicked() {
+                s.gaps = g;
+            }
+        }
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.add_space(8.0);
+            ui.label(RichText::new(tr.compare_cap).font(regular(12.0)).color(TEXT_FAINT));
+            for c in crate::compare::CAPS {
+                if check_chip(ui, &widgets::fmt_speed(c), s.cap == c, ACCENT).clicked() {
+                    s.cap = c;
+                }
+            }
+        });
+        ui.separator();
+        if widgets::menu_item(ui, None, tr.compare_problems, "", s.problems).clicked() {
+            s.problems = !s.problems;
+            s.solo = None;
+        }
+        if (s.solo.is_some() || !s.beats.is_empty()) && widgets::menu_item(ui, None, tr.compare_all_beats, "", false).clicked() {
+            s.solo = None;
+            s.beats.clear();
+        }
+        if s != old {
+            s.on = true;
+            self.set_compare(Some(s));
+        }
+    }
+
+    /// While comparing: the beat, how fast video `idx` plays it, and whether it waits.
+    pub(super) fn compare_tag(&self, idx: usize) -> Option<String> {
+        let cut = self.compare_cut()?;
+        let tr = self.tr();
+        let p = &cut.pieces[cut.at(self.t)];
+        let mut parts = Vec::new();
+        if let Some(b) = p.beat.and_then(|i| self.beats.list.get(i)) {
+            parts.push(b.id.clone());
+        }
+        let v = p.speed[idx];
+        parts.push(if v <= 0.0 { tr.compare_still.to_owned() } else { widgets::fmt_speed((v * 10.0).round() / 10.0) });
+        if cut.waits(idx, self.t) {
+            parts.push(tr.compare_waits.to_owned());
+        }
+        Some(parts.join(" · "))
+    }
+
+    /// Over B while comparing: a beat not found there outlined where it should be, a broken
+    /// one outlined too, with what the check found.
+    pub(super) fn compare_overlay(&self, ui: &Ui, rects: [Option<Rect>; 2], area: Rect) {
+        let Some(cut) = self.compare_cut() else { return };
+        let p = &cut.pieces[cut.at(self.t)];
+        let (Some(i), Some(r)) = (p.beat, rects[1]) else { return };
+        let Some(b) = self.beats.list.get(i) else { return };
+        let tr = self.tr();
+        let (color, dashed, mut text) = if p.expected {
+            let at = format!("{}–{}", short_time(p.range[1][0]), short_time(p.range[1][1]));
+            (DANGER, true, fill(if b.state == Check::Lost { tr.compare_lost } else { tr.compare_unfound }, &[&b.id, &at]))
+        } else if b.state == Check::Broken {
+            (BROKEN, false, fill(tr.compare_broken, &[&b.id]))
+        } else {
+            return;
+        };
+        if !b.note.is_empty() {
+            text = format!("{text}\n{}", b.note);
+        }
+        let r = r.intersect(area).shrink(3.0);
+        if r.width() < 20.0 || r.height() < 20.0 {
+            return;
+        }
+        let painter = ui.painter_at(area);
+        let stroke = Stroke::new(3.0, color);
+        if dashed {
+            let pts = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
+            painter.extend(egui::Shape::dashed_line(&pts, stroke, 12.0, 7.0));
+        } else {
+            painter.rect_stroke(r, 2.0, stroke, StrokeKind::Inside);
+        }
+        let g = painter.layout(text, semibold(13.0), TEXT, (r.width() - 48.0).max(60.0));
+        let plate = Rect::from_center_size(pos2(r.center().x, r.bottom() - 22.0 - g.size().y / 2.0), g.size() + vec2(24.0, 14.0));
+        painter.rect(plate, 8.0, Color32::from_black_alpha(200), Stroke::new(1.5, color), StrokeKind::Inside);
+        painter.galley(plate.min + vec2(12.0, 7.0), g, TEXT);
     }
 
     pub(super) fn toggle_beat_sync(&mut self) {
@@ -306,6 +497,8 @@ impl App {
         if widgets::icon_button(&mut child, Icon::StepBack, 24.0, tr.beat_prev).clicked() {
             self.step_beat(-1);
         }
+        child.add_space(8.0);
+        self.compare_controls(&mut child);
         let right = Rect::from_min_max(pos2(span.0, info.top()), pos2(span.1, info.bottom()));
         self.beat_info(ui, right);
     }
@@ -375,7 +568,24 @@ impl App {
         let (ya, yb) = (lane.top() + 17.0, lane.top() + 23.5);
         // Each beat's bars: (x0, x1) on A, on B, and where it should be on B.
         let mut bars: Vec<[Option<(f32, f32)>; 3]> = Vec::new();
+        let cut = self.compare_cut();
         for (i, b) in self.beats.list.iter().enumerate() {
+            // Comparing: where its piece is, on both.
+            if let Some(cut) = &cut {
+                let mut out = [None; 3];
+                if let Some(p) = cut.pieces.iter().find(|p| p.beat == Some(i)) {
+                    let x0 = x_of(p.t0);
+                    let end = |slot: usize| {
+                        let v = p.speed[slot];
+                        let len = p.range[slot][1] - p.range[slot][0];
+                        x_of(p.t0 + if v > 0.0 { (len / v).min(p.dur) } else { p.dur }).max(x0 + 2.0)
+                    };
+                    out[0] = Some((x0, end(0)));
+                    out[if p.expected { 2 } else { 1 }] = Some((x0, end(1)));
+                }
+                bars.push(out);
+                continue;
+            }
             let mut out = [None; 3];
             for slot in 0..2 {
                 let s = &self.slots[slot];
@@ -404,6 +614,13 @@ impl App {
         });
 
         let p = ui.painter();
+        // Comparing: the stretches between beats shaded.
+        if let Some(cut) = self.compare_cut() {
+            for pc in cut.pieces.iter().filter(|pc| pc.beat.is_none()) {
+                let (x0, x1) = (x_of(pc.t0), x_of(pc.t0 + pc.dur));
+                p.rect_filled(Rect::from_min_max(pos2(x0, ya - 5.0), pos2(x1.max(x0 + 1.0), yb + 5.0)), 0.0, FIELD.gamma_multiply(0.7));
+            }
+        }
         p.line_segment([pos2(lane.left(), yb - 3.0), pos2(lane.right(), yb - 3.0)], Stroke::new(1.0, TRACK));
         let mut label_end = f32::MIN;
         for (i, b) in self.beats.list.iter().enumerate() {
@@ -477,6 +694,17 @@ impl App {
         for c in Check::ALL {
             if widgets::menu_item(ui, None, check_name(tr, c), "", b.state == c).clicked() {
                 self.set_check(i, c);
+            }
+        }
+        if b.a.is_some() && self.slots[0].ready() && self.slots[1].ready() {
+            ui.separator();
+            let solo = self.beats.compare.on && self.beats.compare.solo.as_deref().is_some_and(|id| b.is(id));
+            if widgets::menu_item(ui, Some(Icon::Loop), tr.compare_beat, "", solo).on_hover_text(tr.compare_beat_tip).clicked() {
+                if solo {
+                    self.set_compare(None);
+                } else {
+                    self.compare_beat(i);
+                }
             }
         }
         if self.slots[1].ready() {
