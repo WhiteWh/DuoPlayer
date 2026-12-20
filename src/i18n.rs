@@ -164,6 +164,14 @@ strings! {
     pause: "Pause (Space)", "Пауза (Пробел)";
     loop_on: "Loop is on (L)", "Повтор включён (L)";
     loop_off: "Loop is off (L)", "Повтор выключен (L)";
+    more: "More", "Ещё";
+    menu_loop: "Loop", "Повтор";
+    menu_flip: "Mirror", "Отразить";
+    menu_gray: "Shades of grey", "Оттенки серого";
+    menu_sound: "Sound", "Звук";
+    pairs: "Play as pairs", "Играть парой";
+    pairs_tip: "Play and the timeline go beat by beat: each beat starts on A and B together, B sped up or slowed down to match A; dragging the timeline snaps to the beats. The same as the comparison (C).",
+        "Проигрывание и таймлайн идут по битам: каждый бит начинается на A и B одновременно, B ускорена или замедлена под A; бегунок прилипает к битам. То же, что сравнение (C).";
 
     // Slot cards
     video_n: "Video {}", "Видео {}";
@@ -346,7 +354,7 @@ strings! {
     // How the picture is looked at
     flip_tip: "Mirror the picture left to right: poses and silhouettes look fresh (H)", "Отразить картинку по горизонтали: позы и силуэты видны свежим глазом (H)";
     gray_tip: "Shades of grey: light and shadow without colour (G)", "Оттенки серого: свет и тень без цвета (G)";
-    sound_tip: "Sound {}% (M); the mouse wheel over this button sets the volume", "Звук {}% (M); колесо мыши над кнопкой меняет громкость";
+    sound_tip: "Sound {}% (M)", "Звук {}% (M)";
     muted_tip: "Sound off (M)", "Звук выключен (M)";
     hear_tip: "Hear this video", "Слушать это видео";
     heard_tip: "The sound you hear is this video's", "Слышен звук этого видео";

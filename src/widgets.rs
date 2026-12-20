@@ -61,6 +61,10 @@ pub enum Icon {
     Sound,
     /// A speaker, crossed out: sound off.
     Muted,
+    /// Three dots: more settings.
+    More,
+    /// Two tracks cut into matching pieces: play A and B as pairs.
+    Pair,
 }
 
 fn tri(p: &Painter, pts: [Pos2; 3], color: Color32) {
@@ -176,6 +180,19 @@ pub fn paint_icon(p: &Painter, c: Pos2, s: f32, icon: Icon, color: Color32) {
             for k in 0..4 {
                 let y = -0.9 + k as f32 * 0.5;
                 p.line_segment([at(0.0, y), at(0.0, y + 0.28)], thin);
+            }
+        }
+        Icon::More => {
+            for x in [-0.6, 0.0, 0.6] {
+                p.circle_filled(at(x, 0.0), s * 0.15, color);
+            }
+        }
+        Icon::Pair => {
+            // Two tracks, cut at the same beats.
+            for y in [-0.4, 0.4] {
+                for (x0, x1) in [(-0.95, -0.4), (-0.2, 0.3), (0.5, 0.95)] {
+                    p.rect_filled(Rect::from_min_max(at(x0, y - 0.17), at(x1, y + 0.17)), s * 0.08, color);
+                }
             }
         }
         Icon::Gray => {
@@ -548,17 +565,23 @@ pub fn menu_item(ui: &mut Ui, icon: Option<Icon>, text: &str, shortcut: &str, ch
     }
     let color = if enabled { TEXT } else { TEXT_FAINT };
     let mut x = rect.left() + 10.0;
-    if checked {
+    let tick = |x: f32| {
         p.add(Shape::line(
             vec![pos2(x, rect.center().y), pos2(x + 4.0, rect.center().y + 4.0), pos2(x + 11.0, rect.center().y - 4.0)],
             Stroke::new(1.6, ACCENT_TEXT),
         ));
-    }
-    if let Some(icon) = icon {
-        paint_icon(p, pos2(x + 7.0, rect.center().y), 7.0, icon, if enabled { TEXT_DIM } else { TEXT_FAINT });
+    };
+    match icon {
+        // With an icon, a checked item gets its icon in the accent colour and the tick on the right.
+        Some(icon) => {
+            let c = if !enabled { TEXT_FAINT } else if checked { ACCENT_TEXT } else { TEXT_DIM };
+            paint_icon(p, pos2(x + 7.0, rect.center().y), 7.0, icon, c);
+        }
+        None if checked => tick(x),
+        None => {}
     }
     x += 24.0;
-    let right = if shortcut.is_empty() {
+    let mut right = if shortcut.is_empty() {
         0.0
     } else {
         let g = p.layout_no_wrap(shortcut.to_owned(), regular(12.5), TEXT_FAINT);
@@ -566,6 +589,10 @@ pub fn menu_item(ui: &mut Ui, icon: Option<Icon>, text: &str, shortcut: &str, ch
         p.galley(pos2(rect.right() - 10.0 - w, rect.center().y - g.size().y / 2.0), g, TEXT_FAINT);
         w + 16.0
     };
+    if icon.is_some() && checked {
+        tick(rect.right() - right - 10.0 - 11.0);
+        right += 21.0;
+    }
     let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), regular(13.5), color);
     job.wrap = egui::text::TextWrapping::truncate_at_width(rect.right() - right - x - 8.0);
     let g = p.layout_job(job);

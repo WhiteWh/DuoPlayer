@@ -1361,6 +1361,14 @@ impl App {
                     self.apply(Action::Step(1.0));
                 }
             });
+            // Playing as pairs (the comparison beat by beat), when there are beats to pair.
+            if self.pairs_possible() {
+                ui.add_space(2.0);
+                let on = self.beats.compare.on;
+                if widgets::icon_toggle(ui, Icon::Pair, 34.0, on, &format!("{} (C)\n\n{}", tr.pairs, tr.pairs_tip)).clicked() {
+                    self.set_compare(None);
+                }
+            }
             ui.add_space(10.0);
 
             // Time readout with a fixed width so the timeline does not jitter.
@@ -1373,7 +1381,7 @@ impl App {
             p.galley(pos2(r.left(), y - cur.size().y / 2.0), cur, TEXT);
             p.galley(pos2(r.left() + cur_w, y - tot.size().y / 2.0 + 1.0), tot, TEXT_DIM);
 
-            let width = (ui.available_width() - 48.0 - 3.0 * 38.0).max(60.0);
+            let width = (ui.available_width() - 48.0).max(60.0);
             let spans: Vec<(f64, Color32)> = self
                 .slots
                 .iter()
@@ -1387,7 +1395,20 @@ impl App {
                 self.scrub_resume = Some(self.playing);
                 self.playing = false;
             }
-            if let Some(t) = out.new_t {
+            // Playing as pairs: the beats on the track, and the playhead snaps to them.
+            let starts: Vec<f64> = self.compare_cut().map(|c| c.pieces.iter().filter(|p| p.beat.is_some()).map(|p| p.t0).collect()).unwrap_or_default();
+            let x_of = |t: f64| out.track.left() + out.track.width() * (t / total.max(1e-9)) as f32;
+            for &t0 in &starts {
+                let x = x_of(t0);
+                ui.painter().line_segment([pos2(x, out.track.top() - 3.0), pos2(x, out.track.bottom() + 3.0)], Stroke::new(1.0, TEXT_DIM));
+            }
+            if let Some(mut t) = out.new_t {
+                let snap = 8.0 * total / out.track.width().max(1.0) as f64;
+                if let Some(&b) = starts.iter().min_by(|a, b| (*a - t).abs().total_cmp(&(*b - t).abs())) {
+                    if (b - t).abs() <= snap {
+                        t = b;
+                    }
+                }
                 self.t = t;
             }
             if out.drag_stopped {
@@ -1395,45 +1416,61 @@ impl App {
                 self.last_tick = None;
             }
             ui.add_space(6.0);
-            if widgets::icon_toggle(ui, Icon::Loop, 34.0, self.looping, if self.looping { tr.loop_on } else { tr.loop_off }).clicked() {
-                self.looping = !self.looping;
-            }
-            if widgets::icon_toggle(ui, Icon::Flip, 34.0, self.view.look.flip, tr.flip_tip).clicked() {
-                self.apply(Action::Flip);
-            }
-            if widgets::icon_toggle(ui, Icon::Gray, 34.0, self.view.look.gray, tr.gray_tip).clicked() {
-                self.apply(Action::Gray);
-            }
-            self.sound_button(ui);
+            // The rest in a menu; the button lights up while loop, mirror or grey is on.
+            let any_on = self.looping || self.view.look.flip || self.view.look.gray;
+            let resp = widgets::icon_toggle(ui, Icon::More, 34.0, any_on, tr.more);
+            egui::Popup::menu(&resp).width(250.0).show(|ui| self.more_menu(ui));
         });
         track
     }
 
-    /// Sound on or off; the mouse wheel over it sets the volume.
-    fn sound_button(&mut self, ui: &mut Ui) {
+    /// Whether A and B can be played as pairs: both open and a beat on A.
+    fn pairs_possible(&self) -> bool {
+        self.slots[0].ready() && self.slots[1].ready() && self.beats.list.iter().any(|b| b.a.is_some())
+    }
+
+    /// Whether any open video has sound.
+    fn any_sound(&self) -> bool {
+        self.slots.iter().enumerate().any(|(i, s)| self.in_use(i) && s.info().is_some_and(|info| info.has_audio))
+    }
+
+    /// The menu behind the three dots: loop, mirror, grey, playing as pairs, sound.
+    fn more_menu(&mut self, ui: &mut Ui) {
         let tr = self.tr();
-        let muted = self.settings.muted;
-        let volume = self.settings.volume();
-        let tip = if muted { tr.muted_tip.to_owned() } else { fill(tr.sound_tip, &[&((volume * 100.0).round() as i32)]) };
-        let resp = widgets::icon_toggle(ui, if muted { Icon::Muted } else { Icon::Sound }, 34.0, false, &tip);
-        // The volume as an arc under the speaker.
-        if !muted && volume < 0.999 {
-            let r = resp.rect;
-            let y = r.bottom() - 5.0;
-            let (x0, x1) = (r.left() + 8.0, r.right() - 8.0);
-            ui.painter().line_segment([pos2(x0, y), pos2(x1, y)], Stroke::new(2.0, BORDER));
-            ui.painter().line_segment([pos2(x0, y), pos2(x0 + (x1 - x0) * volume, y)], Stroke::new(2.0, ACCENT));
+        if widgets::menu_item(ui, Some(Icon::Loop), tr.menu_loop, "L", self.looping).on_hover_text(if self.looping { tr.loop_on } else { tr.loop_off }).clicked() {
+            self.looping = !self.looping;
         }
-        if resp.clicked() {
-            self.apply(Action::Mute);
+        if widgets::menu_item(ui, Some(Icon::Flip), tr.menu_flip, "H", self.view.look.flip).on_hover_text(tr.flip_tip).clicked() {
+            self.apply(Action::Flip);
         }
-        if resp.hovered() {
-            let dy = ui.input(|i| i.smooth_scroll_delta.y);
-            if dy != 0.0 {
-                self.settings.volume = Some((volume + dy * 0.002).clamp(0.0, 1.0));
-                self.settings.muted = false;
-                self.settings.save();
+        if widgets::menu_item(ui, Some(Icon::Gray), tr.menu_gray, "G", self.view.look.gray).on_hover_text(tr.gray_tip).clicked() {
+            self.apply(Action::Gray);
+        }
+        if self.pairs_possible() {
+            ui.separator();
+            if widgets::menu_item(ui, Some(Icon::Pair), tr.pairs, "C", self.beats.compare.on).on_hover_text(tr.pairs_tip).clicked() {
+                self.set_compare(None);
             }
+        }
+        // Sound, only when a video has it.
+        if self.any_sound() {
+            ui.separator();
+            let muted = self.settings.muted;
+            let mut volume = self.settings.volume();
+            let tip = if muted { tr.muted_tip.to_owned() } else { fill(tr.sound_tip, &[&((volume * 100.0).round() as i32)]) };
+            if widgets::menu_item(ui, Some(if muted { Icon::Muted } else { Icon::Sound }), tr.menu_sound, "M", !muted).on_hover_text(tip).clicked() {
+                self.apply(Action::Mute);
+            }
+            ui.horizontal(|ui| {
+                ui.add_space(30.0);
+                let w = ui.available_width() - 56.0;
+                if widgets::slider(ui, &mut volume, w, if muted { TEXT_FAINT } else { ACCENT }).changed() {
+                    self.settings.volume = Some(volume);
+                    self.settings.muted = false;
+                    self.settings.save();
+                }
+                ui.label(RichText::new(format!("{}%", (volume * 100.0).round() as i32)).font(regular(12.5)).color(TEXT_DIM));
+            });
         }
     }
 
