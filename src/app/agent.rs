@@ -397,7 +397,10 @@ impl App {
             Command::SeekBeat { id, video, reply } => {
                 let r = match beats::find(&self.beats.list, &id) {
                     Some(i) => {
-                        self.go_to_beat(i, video);
+                        match video {
+                            Some(_) => self.go_to_beat(i, video),
+                            None => self.show_beat(i),
+                        }
                         Ok(())
                     }
                     None => Err(format!("no beat {id:?} in the clip on screen: see GET /v1/beats")),

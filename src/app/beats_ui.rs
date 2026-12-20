@@ -269,6 +269,30 @@ impl App {
         self.beats.active = Some((id, self.t));
     }
 
+    /// Goes to beat `i` as a pair: when nothing would line A and B up on it (no sync by beats,
+    /// no comparison), the comparison comes on, so both start the beat together; when the
+    /// comparison leaves the beat out, it shows the beat on its own.
+    pub(super) fn show_beat(&mut self, i: usize) {
+        let pairs = self.mode != ViewMode::Single
+            && self.beats.list.get(i).is_some_and(|b| b.a.is_some())
+            && self.slots[0].ready()
+            && self.slots[1].ready()
+            && self.beat_sync().is_none();
+        if pairs {
+            let id = self.beats.list[i].id.clone();
+            if !self.beats.compare.on {
+                self.beats.compare.on = true;
+                self.beats.compare.solo = None;
+            }
+            let shown = self.compare_cut().is_some_and(|c| c.pieces.iter().any(|p| p.beat == Some(i)));
+            if !shown {
+                self.beats.compare.solo = Some(id);
+            }
+            self.last_tick = None;
+        }
+        self.go_to_beat(i, None);
+    }
+
     /// The beat at hand: the one last gone to while the playhead stays there, else the one
     /// under the playhead (on B first).
     pub(super) fn current_beat(&self) -> Option<usize> {
@@ -302,7 +326,7 @@ impl App {
                 }
             }
         };
-        self.go_to_beat(i, None);
+        self.show_beat(i);
     }
 
     /// Changes the comparison (None: on or off), keeping the moment shown on B (on A without B).
@@ -714,7 +738,7 @@ impl App {
         }
         if resp.clicked() {
             if let Some(i) = hover {
-                self.go_to_beat(i, None);
+                self.show_beat(i);
             }
         }
         if resp.secondary_clicked() {
@@ -799,16 +823,10 @@ impl App {
         self.layers.open = true;
     }
 
-    /// "1500–1949 · 0:50.0–1:05.0": frames and seconds of a range on video `slot`.
-    fn range_text(&self, slot: usize, r: [i64; 2]) -> String {
+    /// "0:50.0–1:05.0": the seconds of a range of frames on video `slot`.
+    fn span_times(&self, slot: usize, r: [i64; 2]) -> String {
         match self.slots[slot].info() {
-            Some(info) => format!(
-                "{}–{} · {}–{}",
-                r[0],
-                r[1],
-                short_time(info.frame_time(r[0]) - info.first_pts),
-                short_time(info.frame_time(r[1] + 1) - info.first_pts)
-            ),
+            Some(info) => format!("{}–{}", short_time(info.frame_time(r[0]) - info.first_pts), short_time(info.frame_time(r[1] + 1) - info.first_pts)),
             None => format!("{}–{}", r[0], r[1]),
         }
     }
@@ -919,7 +937,7 @@ impl App {
             }
         });
         if let Some(i) = go {
-            self.go_to_beat(i, None);
+            self.show_beat(i);
             self.beats.shown = Some(self.beats.list[i].id.clone());
         }
     }
@@ -943,18 +961,29 @@ impl App {
         let state_g = p.layout_no_wrap(check_name(tr, b.state).to_owned(), semibold(12.0), color);
         let kind_g = (!b.kind.is_empty()).then(|| p.layout_no_wrap(b.kind.clone(), regular(12.0), TEXT_FAINT));
         let anchor_g = (!b.text.is_empty()).then(|| wrapped(b.text.clone(), regular(12.5), TEXT_DIM, 2, inner));
-        let a_line = b.a.map(|r| format!("A  {}", self.range_text(0, r)));
-        let b_line = match b.b {
-            Some(r) => format!("B  {}", self.range_text(1, r)),
-            None => match self.slots[1].info() {
-                Some(info) => {
-                    let e = beats::expected(&self.beats.list, i, 1, info.last_frame());
-                    format!("B  {} · {}", tr.beat_not_on_b, fill(tr.beat_expected_short, &[&self.range_text(1, e)]))
-                }
-                None => format!("B  {}", tr.beat_not_on_b),
-            },
+        // Where the beat is: with A, as one pair "A … ↔ B …", its frames under it.
+        let b_range = b.b.or_else(|| self.slots[1].info().map(|info| beats::expected(&self.beats.list, i, 1, info.last_frame())));
+        let b_times = match (b.b, b_range) {
+            (Some(r), _) => self.span_times(1, r),
+            (None, Some(e)) => format!("{} · {}", tr.beat_not_on_b, fill(tr.beat_expected_short, &[&self.span_times(1, e)])),
+            (None, None) => tr.beat_not_on_b.to_owned(),
         };
-        let where_g = wrapped([a_line, Some(b_line)].into_iter().flatten().collect::<Vec<_>>().join("\n"), regular(12.0), TEXT_FAINT, 3, inner);
+        let where_text = match b.a {
+            Some(r) => format!("A {}  ↔  B {b_times}", self.span_times(0, r)),
+            None => format!("B {b_times}"),
+        };
+        let where_g = wrapped(where_text, regular(12.0), TEXT_DIM, 3, inner);
+        let pair = b.a.is_some() && self.slots[0].ready() && self.slots[1].ready();
+        let frames = match (b.a, b_range) {
+            (Some(a), Some(r)) => format!("{}–{}  ↔  {}–{}{}", a[0], a[1], r[0], r[1], if b.b.is_none() { " ?" } else { "" }),
+            (Some(a), None) => format!("{}–{}", a[0], a[1]),
+            (None, Some(r)) => format!("{}–{}", r[0], r[1]),
+            (None, None) => String::new(),
+        };
+        let pair_g = pair.then(|| p.layout_no_wrap(tr.beat_pair.to_owned(), regular(11.5), TEXT));
+        let pair_w = pair_g.as_ref().map_or(0.0, |g| g.size().x + 30.0);
+        let frames_g = wrapped(frames, regular(11.5), TEXT_FAINT, 1, inner - pair_w - 6.0);
+        let frames_h = frames_g.size().y.max(if pair { 20.0 } else { 0.0 });
         let note = if b.note.is_empty() { None } else { Some(if b.author.is_empty() { b.note.clone() } else { format!("{}: {}", b.author, b.note) }) };
         let note_g = note.map(|n| wrapped(n, regular(12.5), TEXT, 3, inner));
         let comments: Vec<BeatComment> = self.layers.list.iter().filter(|l| l.beat.eq_ignore_ascii_case(&b.id)).map(|l| BeatComment::of(l, tr)).collect();
@@ -965,6 +994,7 @@ impl App {
         for g in [&anchor_g, &Some(where_g.clone()), &note_g].into_iter().flatten() {
             h += g.size().y + 3.0;
         }
+        h += frames_h + 3.0;
         let comments_top = h + 2.0;
         let comment_hs: Vec<f32> = comment_gs.iter().map(|g| COMMENT_HEAD + g.size().y + 8.0).collect();
         h += 2.0 + comment_hs.iter().map(|ch| ch + 3.0).sum::<f32>();
@@ -993,12 +1023,45 @@ impl App {
         }
         p.galley(pos2(rect.right() - 8.0 - state_g.size().x, y + (line_h - state_g.size().y) / 2.0), state_g, color);
         y += line_h + 2.0;
-        for (g, c) in [(anchor_g, TEXT_DIM), (Some(where_g), TEXT_FAINT), (note_g, TEXT)] {
+        let mut play_pair = false;
+        for (k, g, c) in [(0, anchor_g, TEXT_DIM), (1, Some(where_g), TEXT_DIM), (2, note_g, TEXT)] {
             if let Some(g) = g {
                 let gh = g.size().y;
                 p.galley(pos2(x, y), g, c);
                 y += gh + 3.0;
             }
+            if k != 1 {
+                continue;
+            }
+            // The frames, and a button to play the pair.
+            p.galley(pos2(x, y + (frames_h - frames_g.size().y) / 2.0), frames_g.clone(), TEXT_FAINT);
+            if let Some(g) = pair_g.clone() {
+                let on = self.beats.compare.on && self.beats.compare.solo.as_deref().is_some_and(|id| b.is(id));
+                let r = Rect::from_min_size(pos2(rect.right() - 8.0 - pair_w, y), vec2(pair_w, frames_h));
+                let pr = ui.interact(r, Id::unique(("beat-pair", i)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(tr.beat_pair_tip);
+                let fill_c = if on { ACCENT.gamma_multiply(0.35) } else if pr.hovered() { FIELD_HOVER } else { Color32::from_black_alpha(60) };
+                p.rect_filled(r, 10.0, fill_c);
+                if on {
+                    p.rect_stroke(r, 10.0, Stroke::new(1.0, ACCENT), StrokeKind::Inside);
+                }
+                widgets::paint_icon(&p, pos2(r.left() + 13.0, r.center().y), 5.5, if on { Icon::Pause } else { Icon::Play }, if on { ACCENT } else { TEXT });
+                p.galley(pos2(r.left() + 23.0, r.center().y - g.size().y / 2.0), g, TEXT);
+                if pr.clicked() {
+                    play_pair = true;
+                }
+            }
+            y += frames_h + 3.0;
+        }
+        if play_pair {
+            let on = self.beats.compare.on && self.beats.compare.solo.as_deref().is_some_and(|id| b.is(id));
+            if on {
+                // Back to the whole comparison, at this beat.
+                self.beats.compare.solo = None;
+                self.show_beat(i);
+            } else {
+                self.compare_beat(i);
+            }
+            self.beats.shown = Some(b.id.clone());
         }
 
         // The comments about the beat: who, which video, frames, state, text. Click: go to it.

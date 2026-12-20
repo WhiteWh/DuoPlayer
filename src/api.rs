@@ -1375,7 +1375,7 @@ fn endpoints() -> Value {
             "POST /v1/compare": "{on, gaps: fit|cut|keep, cap: 2|4|8, problems, beats: [IDs] (none: all), beat: ID (that one over and over; null: all)}: compare beat by beat: each beat starts together on A and B, A at its pace, B sped up or slowed down to take as long (up to cap); a beat not found on B is shown where it should be, outlined",
             "POST /v1/export": "{path: FULL.mp4, height, fps, layers: true|false, mode: side_by_side|overlay|single}: export the view as on screen (trims, speeds, comments, and the comparison beat by beat when it is on) to an H.264 MP4; runs in the background",
             "GET /v1/export": "the export: running with frames_done of frames, or how the last one ended (ok, error)",
-            "POST /v1/seek {beat: ID, video}": "go to a beat (with the sync on, both videos show it)",
+            "POST /v1/seek {beat: ID, video}": "go to a beat on A and B together: without the sync by beats the comparison comes on (with video: only that video)",
             "POST /v1/comments": "add a comment: {video, frames:[from,to] | frame, text, at:[x,y], color:'#rrggbb', size, name, marks:[{type, points, color, width, text}]}",
             "DELETE /v1/comments/ID": "remove a comment",
             "POST /v1/comments/ID": "{status: fixed|open|accepted, note: TEXT, author}: say a remark is fixed (and how), or answer it",

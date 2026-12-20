@@ -457,7 +457,7 @@ fn tools() -> Vec<Value> {
             "seek",
             "Go to a frame",
             "Moves the playhead of the person's player to a frame or time of video A or B, or to a beat.",
-            json!({ "video": video, "frame": { "type": "integer" }, "time": { "type": "number" }, "beat": { "type": "string", "description": "A beat's id: goes to its start (with the sync on, on both videos)" } }),
+            json!({ "video": video, "frame": { "type": "integer" }, "time": { "type": "number" }, "beat": { "type": "string", "description": "A beat's id: goes to its start on A and B together (without the sync by beats the comparison comes on); with video, only on that video" } }),
             &[],
             &rw,
         ),

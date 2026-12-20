@@ -95,9 +95,11 @@ of its own; one clip per recording: duo add REFERENCE.mp4 RUN.mp4)
   beats --report md [--out FILE.md] [--height H] [--item N]
                                  a report: what is lost or broken (with a PNG of A | B for each
                                  into img/ next to FILE.md), then every beat. No --out: printed
-  seek --beat ID [--video A|B]   goes to a beat; shot --beat ID [--video A|B] [--end]: its frame
-                                 on A and B side by side; comment --beat ID: a comment about it
-                                 (without --frames it lies on the beat's frames on that video)
+  seek --beat ID [--video A|B]   goes to a beat, on A and B together (the comparison comes on
+                                 without the sync by beats; --video: only there); shot --beat ID
+                                 [--video A|B] [--end]: its frame on A and B side by side;
+                                 comment --beat ID: a comment about it (without --frames it lies
+                                 on the beat's frames on that video)
 
 WAIT FOR THE USER
   wait --sent [--timeout S]      until the user presses "Send to agent" in DuoPlayer

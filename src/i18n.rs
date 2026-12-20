@@ -403,6 +403,9 @@ strings! {
     beat_filter_problems: "Problems", "Проблемы";
     beat_filter_problems_tip: "Lost or broken", "Потерянные и сломанные";
     beat_expected_short: "expected in {}", "ожидается в {}";
+    beat_pair: "Play as pair", "Играть парой";
+    beat_pair_tip: "This beat on A and B together, over and over: the comparison of this beat alone. Click again: back to all beats.",
+        "Этот бит на A и B вместе, по кругу: сравнение только по нему. Ещё раз — обратно ко всем битам.";
     beat_comment_on: "Comment on {}", "Комментарий на {}";
     beat_open_comment: "Comment: {}", "Комментарий: {}";
     beat_edit_note: "Note…", "Заметка…";
