@@ -181,6 +181,7 @@ impl App {
                     o.insert("fps".into(), info.fps.into());
                     o.insert("frames".into(), (info.last_frame() + 1).into());
                     o.insert("duration".into(), info.duration.into());
+                    o.insert("has_audio".into(), info.has_audio.into());
                     o.insert("trim".into(), json!({ "start": s.start, "end": s.end.min(info.duration), "speed": s.speed }));
                     if let Some(f) = s.frame_no() {
                         o.insert("frame".into(), f.into());
