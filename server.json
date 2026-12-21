@@ -3,7 +3,7 @@
   "name": "io.github.WhiteWh/duoplayer",
   "title": "DuoPlayer",
   "description": "Windows video review player: read a person's comments on frames, add fixes as new versions",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "websiteUrl": "https://github.com/WhiteWh/DuoPlayer#working-with-an-ai-agent",
   "repository": {
     "url": "https://github.com/WhiteWh/DuoPlayer",
@@ -21,9 +21,9 @@
   "packages": [
     {
       "registryType": "mcpb",
-      "identifier": "https://github.com/WhiteWh/DuoPlayer/releases/download/v1.5.0/DuoPlayer.mcpb",
-      "version": "1.5.0",
-      "fileSha256": "d8d579096a751d5b8bee9f5993b516907c37a74b3a164fe36a35aef5b1cc7fd7",
+      "identifier": "https://github.com/WhiteWh/DuoPlayer/releases/download/v1.6.0/DuoPlayer.mcpb",
+      "version": "1.6.0",
+      "fileSha256": "e2e29e37037e043389dcd90a1c2a54d775f72ef92dbaa5e1e782d8d39862cc21",
       "transport": {
         "type": "stdio"
       }

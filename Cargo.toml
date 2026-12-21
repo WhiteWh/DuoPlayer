@@ -1,6 +1,6 @@
 [package]
 name = "duoplayer"
-version = "1.5.0"
+version = "1.6.0"
 edition = "2024"
 description = "Play two videos at once, side by side or overlaid, comment them, and hand the comments to an AI agent"
 license = "GPL-3.0-or-later"
