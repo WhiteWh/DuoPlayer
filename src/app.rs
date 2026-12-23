@@ -424,6 +424,24 @@ impl App {
         (0..2).filter(|&i| self.in_use(i)).map(|i| self.slots[i].length()).fold(0.0, f64::max)
     }
 
+    /// Whether playing starts over at the end.
+    fn loops(&self) -> bool {
+        self.looping || self.beats.compare.solo.is_some()
+    }
+
+    /// While playing in a loop: the last media time video `i` shows and the one it starts over
+    /// from. None while it is still to jump on the way there (from beat to beat).
+    fn loop_ends(&self, i: usize) -> Option<(f64, f64)> {
+        if !self.playing || !self.loops() {
+            return None;
+        }
+        let through = match self.compare_cut() {
+            Some(c) => c.at(self.t) + 1 == c.pieces.len(),
+            None => i == 1 || self.beat_sync().is_none(),
+        };
+        through.then(|| (self.slot_media(i, self.total()).0, self.slot_media(i, 0.0).0))
+    }
+
     fn any_ready(&self) -> bool {
         (0..2).any(|i| self.in_use(i) && self.slots[i].ready())
     }
@@ -863,7 +881,7 @@ impl App {
             self.t += dt;
             let total = self.total();
             if self.t >= total {
-                if (self.looping || self.beats.compare.solo.is_some()) && total > 0.0 {
+                if self.loops() && total > 0.0 {
                     self.t = 0.0;
                 } else {
                     self.t = total;
@@ -879,12 +897,16 @@ impl App {
         let t = self.t;
         let gpu_failed = self.gpu.lock().unwrap_or_else(|e| e.into_inner()).failed();
         let media = [self.slot_media(0, t).0, self.slot_media(1, t).0];
+        let looped = [self.loop_ends(0), self.loop_ends(1)];
         for (i, slot) in self.slots.iter_mut().enumerate() {
             if !slot.ready() || !in_use[i] {
                 continue;
             }
             slot.pos = media[i];
             let pos = slot.pos;
+            if let Some(v) = &slot.video {
+                v.set_loop(looped[i]);
+            }
             if let Some(frame) = slot.video.as_mut().and_then(|v| v.update(pos)) {
                 if gpu_failed {
                     let image = render::to_color_image(&frame.picture);

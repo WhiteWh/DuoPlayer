@@ -30,6 +30,8 @@ const EPS: f64 = 1e-4;
 const DECODE_THROUGH: f64 = 2.0;
 /// Decoded read-ahead kept in front of the playhead, seconds.
 const LOOKAHEAD: f64 = 1.0;
+/// Decoded ahead at the start of a loop while its end plays, seconds.
+const LOOP_HEAD: f64 = 0.5;
 /// While the exact frame is decoding, a cached frame at most this far away stands in for it.
 const NEAR: f64 = 2.5;
 
@@ -248,11 +250,13 @@ struct Cache {
     /// not always start at 0 (B-frame delay); it is shown for any earlier time.
     first: Option<f64>,
     last: Option<f64>,
+    /// Playing in a loop: the last media time it shows, and the one it starts over from.
+    looped: Option<(f64, f64)>,
 }
 
 impl Cache {
     fn new() -> Self {
-        Self { frames: BTreeMap::new(), bytes: 0, budget: cache_budget(), first: None, last: None }
+        Self { frames: BTreeMap::new(), bytes: 0, budget: cache_budget(), first: None, last: None, looped: None }
     }
 
     fn at_or_before(&self, t: f64) -> Option<&Frame> {
@@ -305,9 +309,41 @@ impl Cache {
         }
     }
 
-    /// Whether the decoded frames ahead of `t` already take half of the budget.
+    /// Whether the read-ahead already takes half of the budget: the frames that follow `t`
+    /// without a gap. Those after a gap do not count, they make room for it: once a loop starts
+    /// over, the cache is full of the end of the clip.
     fn ahead_full(&self, t: f64) -> bool {
-        self.frames.range(key(t)..).map(|(_, f)| f.picture.bytes()).sum::<usize>() * 2 >= self.budget
+        let end = self.run_end(t);
+        let ahead = self.frames.range(key(t)..).take_while(|(_, f)| f.pts < end);
+        ahead.map(|(_, f)| f.picture.bytes()).sum::<usize>() * 2 >= self.budget
+    }
+
+    /// With the end of the loop near, so that the frames up to it take at most half of the
+    /// budget: the span at its start to have decoded when it starts over, at most a quarter.
+    fn loop_head(&self, t: f64) -> Option<(f64, f64)> {
+        let (end, start) = self.looped.filter(|&(end, start)| t >= start && t <= end && end - t < LOOKAHEAD)?;
+        let most = self.fits(t, 4)?.min(LOOP_HEAD);
+        (end - t <= self.fits(t, 2)? && most > 0.0).then_some((start, (start + most).min(end)))
+    }
+
+    /// How long the frames are that fit one `part`-th of the budget, going by the one at `t`.
+    fn fits(&self, t: f64, part: usize) -> Option<f64> {
+        let f = self.covering(t)?;
+        Some((self.budget / part / f.picture.bytes().max(1)) as f64 * f.dur)
+    }
+
+    /// What to decode for playback at `t`, whose frame is there: the end of the read-ahead,
+    /// else, when that reaches the end of the loop, the start of the loop.
+    fn read_ahead(&self, t: f64) -> Option<f64> {
+        let run = self.run_end(t);
+        let head = self.loop_head(t);
+        if let (Some((start, to)), Some((end, _))) = (head, self.looped) {
+            if run > end {
+                let ready = self.run_end(start);
+                return (ready < to - EPS).then_some(ready);
+            }
+        }
+        (run.is_finite() && run - t < LOOKAHEAD && !self.ahead_full(t)).then_some(run)
     }
 
     fn contains(&self, pts: f64) -> bool {
@@ -321,10 +357,18 @@ impl Cache {
         }
     }
 
-    /// Drops the frames farthest from `t` until the cache fits its budget.
+    /// Drops the frames farthest from `t` until the cache fits its budget, but not the
+    /// read-ahead (half of the budget at most) nor, near its end, the start of the loop: they
+    /// would be decoded again at once, over and over.
     fn evict(&mut self, t: f64) {
+        let (from, to) = self.loop_head(t).unwrap_or((t, t));
+        // The frame that fills the half is over it.
+        let ahead = self.covering(t).zip(self.fits(t, 2)).map_or(t, |(f, half)| t + half.min(LOOKAHEAD) + f.dur);
         while self.bytes > self.budget {
-            let (Some((&k0, f0)), Some((&k1, f1))) = (self.frames.first_key_value(), self.frames.last_key_value()) else {
+            let spare = |f: &Frame| (f.pts + f.dur <= from || f.pts >= to) && (f.pts <= t || f.pts > ahead);
+            let first = self.frames.iter().find(|(_, f)| spare(f));
+            let last = self.frames.iter().rev().find(|(_, f)| spare(f));
+            let (Some((&k0, f0)), Some((&k1, f1))) = (first, last) else {
                 break;
             };
             let (d0, d1) = (t - (f0.pts + f0.dur), f1.pts - t);
@@ -432,6 +476,16 @@ impl Video {
                 self.error = Some(e.clone());
                 true
             }
+        }
+    }
+
+    /// While playing in a loop: the last media time it shows and the one it starts over from, to
+    /// have the start decoded by then.
+    pub fn set_loop(&self, looped: Option<(f64, f64)>) {
+        let mut st = self.shared.lock();
+        if st.cache.looped != looped {
+            st.cache.looped = looped;
+            self.shared.cond.notify_all();
         }
     }
 
@@ -1017,8 +1071,7 @@ fn run(source: &MediaSource, shared: &Shared, ctx: &egui::Context) -> windows::c
                 let t = st.desired;
                 let c = &st.cache;
                 let need = if c.covering(t).is_some() {
-                    let end = c.run_end(t);
-                    (end.is_finite() && end - t < LOOKAHEAD && !c.ahead_full(t)).then_some(end)
+                    c.read_ahead(t)
                 } else {
                     // Past the end of the stream the last frame stands in.
                     Some(c.last.map_or(t, |l| t.min(l)))
@@ -1183,6 +1236,147 @@ mod tests {
             assert!(t0.elapsed() < Duration::from_secs(10), "timeout waiting for {desired}");
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    /// A grey picture of `w`×`h`, for cache tests.
+    fn blank(w: usize, h: usize) -> Arc<Picture> {
+        let color = ColorSpace { matrix: Matrix::Bt709, full_range: false };
+        Arc::new(Picture { width: w, height: h, y: vec![128; w * h], uv: vec![128; w * h / 2], color, full_chroma: false, pool: Arc::default() })
+    }
+
+    /// After a jump back (a loop starting over) the frames left from the end of the clip are not
+    /// read-ahead: they must not stop the decoder from reading ahead.
+    #[test]
+    fn frames_of_the_end_are_not_read_ahead() {
+        let fd = 1.0 / 60.0;
+        let mut c = Cache::new();
+        let size = blank(64, 64).bytes();
+        c.budget = size * 100;
+        for n in 200..300 {
+            c.insert(Frame { pts: n as f64 * fd, dur: fd, picture: blank(64, 64) });
+        }
+        // Back at the start, one frame decoded.
+        c.insert(Frame { pts: 0.0, dur: fd, picture: blank(64, 64) });
+        c.evict(0.0);
+        assert!(!c.ahead_full(0.0), "the end of the clip counts as read-ahead");
+        // Reading ahead takes half of the budget, and pushes out the end of the clip, not itself.
+        let mut n = 1;
+        while !c.ahead_full(0.0) {
+            c.insert(Frame { pts: n as f64 * fd, dur: fd, picture: blank(64, 64) });
+            c.evict(0.0);
+            n += 1;
+            assert!(n <= 100, "read-ahead never fills");
+        }
+        assert!((49..=51).contains(&n), "{n} frames ahead");
+        assert!((c.run_end(0.0) - n as f64 * fd).abs() < 1e-6, "read-ahead has holes");
+        assert!(c.bytes <= c.budget);
+    }
+
+    /// Near the end of a loop its start is decoded next, stays in the cache, and does not take
+    /// the place of the frames still to play.
+    #[test]
+    fn the_start_of_a_loop_is_ready_at_its_end() {
+        let fd = 1.0 / 60.0;
+        let frame = |n: i64| Frame { pts: n as f64 * fd, dur: fd, picture: blank(64, 64) };
+        // Room for 7 frames (8K), 32 or 33 (4K), 72 (1440p), 120 or 129 (1080p), of a loop of 300.
+        for room in [7, 32, 33, 72, 120, 129] {
+            let mut c = Cache::new();
+            c.budget = blank(64, 64).bytes() * room;
+            c.looped = Some((300.0 * fd - 0.0005, 0.0));
+            let mut head_from = None;
+            for n in 150..300 {
+                let t = (n as f64 + 0.5) * fd;
+                if c.covering(t).is_none() {
+                    c.insert(frame(n));
+                    c.evict(t);
+                }
+                // The decoder is quick: all it wants before the next tick.
+                let mut decoded = 0;
+                while let Some(need) = c.read_ahead(t) {
+                    let k = (need / fd).round() as i64;
+                    if k < 100 && head_from.is_none() {
+                        head_from = Some(n);
+                    }
+                    assert!(k < 100 || head_from.is_none(), "back to frame {k} after the start of the loop");
+                    c.insert(frame(k));
+                    c.evict(t);
+                    decoded += 1;
+                    assert!(decoded < 200, "decodes and drops the same frames over and over");
+                }
+                assert!(c.covering(t).is_some());
+                assert!(c.bytes <= c.budget, "{} frames in room for {room}", c.frames.len());
+            }
+            let ready = (c.run_end(0.0) / fd).round() as usize;
+            println!("room for {room}: the start from frame {head_from:?} on, {ready} frames ready");
+            assert_eq!(ready, (room / 4).min(30));
+        }
+    }
+
+    /// Plays clips in a loop the way `App::tick` does (60 ticks a second, the clock stands while
+    /// a frame is missing) and measures the pace: timeline seconds per real second, each half
+    /// second. Run with DUO_TEST_PACE_FILE=a.mp4[|b.mp4], clips longer than the cache holds.
+    #[test]
+    fn playback_keeps_its_pace() {
+        let Ok(paths) = std::env::var("DUO_TEST_PACE_FILE") else {
+            eprintln!("DUO_TEST_PACE_FILE not set, skipping");
+            return;
+        };
+        let mut videos: Vec<Video> = paths.split('|').map(open).collect();
+        let total = videos.iter().map(|v| v.info.as_ref().unwrap().duration).fold(0.0, f64::max);
+        for v in &mut videos {
+            settle(v, 0.0);
+        }
+        let tick = Duration::from_micros(16_667);
+        let mut t = 0.0;
+        let mut worst = f64::INFINITY;
+        for pass in 0..3 {
+            let (mut last, start) = (Instant::now(), Instant::now());
+            let (mut mark, mut mark_t) = (Instant::now(), t);
+            let (mut stalls, mut at_start, mut paces) = (0, 0.0, Vec::new());
+            loop {
+                std::thread::sleep(tick.saturating_sub(last.elapsed()));
+                let now = Instant::now();
+                let dt = (now - last).as_secs_f64();
+                last = now;
+                if videos.iter().any(Video::waiting) {
+                    stalls += 1;
+                    if t < 0.05 {
+                        at_start += dt;
+                    }
+                } else {
+                    t += dt;
+                }
+                let end = t >= total;
+                if end || t - mark_t >= 0.5 {
+                    let real = mark.elapsed().as_secs_f64();
+                    if real > 0.2 {
+                        paces.push((t - mark_t) / real);
+                    }
+                    (mark, mark_t) = (Instant::now(), t);
+                }
+                if end {
+                    t = 0.0;
+                }
+                for v in &mut videos {
+                    let last = v.info.as_ref().unwrap().duration - 0.0005;
+                    v.set_loop(Some((last, 0.0)));
+                    v.update(t.min(last));
+                }
+                if end {
+                    break;
+                }
+            }
+            let list: Vec<String> = paces.iter().map(|p| format!("{p:.2}")).collect();
+            println!(
+                "pass {pass}: {total:.2} s in {:.2} s, {stalls} ticks standing ({:.0} ms at the start), seeks {:?}, pace {}",
+                start.elapsed().as_secs_f64(),
+                at_start * 1000.0,
+                videos.iter().map(seeks).collect::<Vec<_>>(),
+                list.join(" ")
+            );
+            worst = paces.iter().copied().fold(worst, f64::min);
+        }
+        assert!(worst > 0.95, "playback slowed down to {worst:.2}x");
     }
 
     /// Clips whose first frame starts after 0 (B-frame delay): holding the playhead at 0 must
