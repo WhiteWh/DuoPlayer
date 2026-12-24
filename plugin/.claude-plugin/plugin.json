@@ -1,7 +1,7 @@
 {
   "name": "duoplayer",
   "displayName": "DuoPlayer",
-  "version": "1.6.1",
+  "version": "1.7.0",
   "description": "Review animation renders with the person in DuoPlayer, a Windows video player: read their comments on frames, add your fix as the next version, mark what you fixed.",
   "author": {
     "name": "WhiteWh",
