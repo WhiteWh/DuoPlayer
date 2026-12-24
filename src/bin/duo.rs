@@ -66,6 +66,19 @@ REVIEW FOLDERS (a folder of clips the person goes through and comments one by on
                                  beats, beat work on that clip instead of the one on screen; comments and
                                  shots take --all for every clip (shots: a subfolder per clip)
 
+WHO FIXES A CLIP (the person comments on a clip and presses "Send for fixes: NAME")
+  assign ITEM|--folder [--to NAME] [--session self|zerus://...] | --nobody
+                                 who fixes that clip, or every clip of the folder that has no
+                                 agent of its own. With a session (self: the Zerus session this
+                                 runs in) the comments are sent into it when the person presses
+                                 the button, also while it works or sleeps, and also after it is
+                                 started again. Without one: duo wait --sent
+  take ITEM [--author NAME]      you are at work on the clip handed over: the person sees it.
+                                 A new version or duo fixed ends it: the clip then says
+                                 "Updated by agent" until the person opens it.
+                                 items lists it: handed_over (sent, delivered, unconfirmed,
+                                 taken), updated
+
 BEATS (QA: the events of a reference video A, checked on a new recording B with timing
 of its own; one clip per recording: duo add REFERENCE.mp4 RUN.mp4)
   beats import FILE.json [--replace] [--item N]
@@ -102,7 +115,8 @@ of its own; one clip per recording: duo add REFERENCE.mp4 RUN.mp4)
                                  on the beat's frames on that video)
 
 WAIT FOR THE USER
-  wait --sent [--timeout S]      until the user presses "Send to agent" in DuoPlayer
+  wait --sent [--timeout S]      until the user sends comments for fixes in DuoPlayer ("items": the
+                                 clips handed over); at once if they did while nobody waited
   wait [--since REV] [--timeout S]
                                  until the comments change (REV: "revision" from comments)
                                  No --timeout: waits as long as it takes.
@@ -131,7 +145,8 @@ OPTIONS
   --port P --token T             connect here instead of reading %APPDATA%\DuoPlayer\api.json
 
 TYPICAL LOOP
-  duo wait --sent                # the person reviews and presses "Send to agent"
+  duo assign --folder --to "Me" --session self   # in a Zerus session: comments come to you
+  duo wait --sent                # else: the person reviews and presses "Send to agent"
   duo shots --open --out review  # read review/comments.json, look at the PNGs
   ... fix the animation, render it next to the old one as walk_v2.mp4 ...
   duo version walk_v2.mp4        # (not needed in a review folder) shown as B, the old one as A
@@ -480,7 +495,7 @@ fn main() {
             for it in v["items"].as_array().into_iter().flatten() {
                 let videos: Vec<&str> = it["videos"].as_array().into_iter().flatten().filter_map(|x| x["name"].as_str()).collect();
                 println!(
-                    "{} #{} [{}] {} - {} comments, {} open{} ({}){}",
+                    "{} #{} [{}] {} - {} comments, {} open{} ({}){}{}{}{}",
                     if it["current"] == true { ">" } else { " " },
                     it["id"],
                     it["status"].as_str().unwrap_or("?"),
@@ -489,7 +504,10 @@ fn main() {
                     it["open"],
                     it["versions"].as_u64().map(|n| format!(", {n} versions")).unwrap_or_default(),
                     videos.join(" | "),
-                    it["added_by"].as_str().map(|a| format!(" from {a}")).unwrap_or_default()
+                    it["added_by"].as_str().map(|a| format!(" from {a}")).unwrap_or_default(),
+                    it["agent"]["name"].as_str().map(|a| format!(", fixed by {a}")).unwrap_or_default(),
+                    it["handed_over"]["state"].as_str().map(|s| format!(", HANDED OVER ({s})")).unwrap_or_default(),
+                    if it["updated"].is_object() { ", updated, not looked at yet" } else { "" }
                 );
             }
         }
@@ -501,6 +519,29 @@ fn main() {
                 Some(s) => print(&conn.json("POST", &format!("/v1/items/{id}"), Some(&json!({ "status": s })))),
                 None => print(&conn.json("POST", &format!("/v1/items/{id}/open"), None)),
             }
+        }
+        "assign" => {
+            let folder = args.flag("--folder") | args.flag("--all");
+            let nobody = args.flag("--nobody");
+            let name = args.opt("--to");
+            let session = args.opt("--session").map(|s| if s == "self" { own_session() } else { s });
+            let id = args.rest();
+            let path = match (folder, id.as_slice()) {
+                (true, []) => "/v1/folder".to_owned(),
+                (false, [id]) => format!("/v1/items/{id}"),
+                _ => fail(1, "duo assign ITEM|--folder [--to NAME] [--session self|zerus://...] | --nobody"),
+            };
+            if !nobody && name.is_none() && session.is_none() {
+                fail(1, "say who: --to NAME and/or --session self (or --nobody)");
+            }
+            let agent = if nobody { Value::Null } else { json!({ "name": name, "session": session }) };
+            print(&conn.json("POST", &path, Some(&json!({ "agent": agent }))));
+        }
+        "take" => {
+            let author = args.opt("--author").unwrap_or_default();
+            let id = args.rest();
+            let [id] = id.as_slice() else { fail(1, "duo take ITEM [--author NAME]") };
+            print(&conn.json("POST", &format!("/v1/items/{id}"), Some(&json!({ "taken": true, "author": author }))));
         }
         "add" => {
             let name = args.opt("--name");
@@ -794,6 +835,16 @@ fn main() {
     }
 }
 
+/// The Zerus session this command runs in.
+fn own_session() -> String {
+    let out = std::process::Command::new(std::env::var_os("HGS_EXECUTABLE").unwrap_or_else(|| "hgs".into())).args(["self", "--json"]).output();
+    let v: Value = out.ok().and_then(|o| serde_json::from_slice(&o.stdout).ok()).unwrap_or(Value::Null);
+    match v["uri"].as_str() {
+        Some(r) => r.to_owned(),
+        None => fail(1, "--session self: this is not a Zerus session (hgs self --json gives no reference)"),
+    }
+}
+
 /// `--item ID` or `--all`.
 fn item_arg(args: &mut Args) -> Option<String> {
     if args.flag("--all") { Some("all".into()) } else { args.opt("--item") }
@@ -949,6 +1000,10 @@ fn print_text(v: &Value) {
             for line in t.lines() {
                 println!("    {line}");
             }
+        }
+        for m in c["marks"].as_array().into_iter().flatten().filter(|m| m["type"] == "basis") {
+            let t = |k: &str| m[k].as_str().unwrap_or("?").to_owned();
+            println!("    3D basis at {}: {} axes ({}); on the picture: {}", m["points"][0], t("system"), t("axis_meaning"), t("on_picture"));
         }
         for r in c["replies"].as_array().into_iter().flatten() {
             println!("    > {}: {}", r["author"].as_str().unwrap_or("?"), r["text"].as_str().unwrap_or(""));

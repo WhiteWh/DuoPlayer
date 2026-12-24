@@ -223,7 +223,7 @@ fn call(conn: &Conn, name: &str, args: &Value, author: &str) -> Result<Vec<Value
                 let q = query(&[("handoff", handoff.to_string()), ("timeout", format!("{left:.1}"))]);
                 let v = conn.try_json("GET", &format!("/v1/wait?{q}"), None, Duration::from_secs_f64(left + 30.0)).map_err(|(_, e)| e)?;
                 if v["sent"] == true {
-                    return Ok(text(&json!({ "sent": true, "next": "get_comments with status \"open\"" })));
+                    return Ok(text(&json!({ "sent": true, "items": v["items"], "next": "take_item for each of items (clips handed over), then get_comments with status \"open\" (and item)" })));
                 }
                 if start.elapsed().as_secs_f64() >= timeout {
                     return Ok(text(&json!({ "sent": false, "timeout": true })));
@@ -238,6 +238,18 @@ fn call(conn: &Conn, name: &str, args: &Value, author: &str) -> Result<Vec<Value
         "set_item_status" => {
             let id = args["id"].as_u64().ok_or("id: the clip's id")?;
             Ok(text(&post(conn, &format!("/v1/items/{id}"), &pick(args, &["status"]))?))
+        }
+        "take_item" => {
+            let id = args["id"].as_u64().ok_or("id: the clip's id")?;
+            Ok(text(&post(conn, &format!("/v1/items/{id}"), &json!({ "taken": true, "author": args["author"].as_str().unwrap_or(author) }))?))
+        }
+        "assign_agent" => {
+            let path = match args["id"].as_u64() {
+                Some(id) => format!("/v1/items/{id}"),
+                None => "/v1/folder".into(),
+            };
+            let agent = if args["nobody"] == true { Value::Null } else { pick(args, &["name", "session"]) };
+            Ok(text(&post(conn, &path, &json!({ "agent": agent }))?))
         }
         "add_item" => {
             let mut body = pick(args, &["videos", "name", "open"]);
@@ -343,7 +355,7 @@ fn tools() -> Vec<Value> {
         tool(
             "get_comments",
             "Read comments",
-            "The person's comments: id, video A/B, version, status (open: to fix; fixed: you fixed it, the person checks; accepted), frame range and time, text, shapes (points are 0..1 of the frame, points_px pixels), replies. Also the videos and versions.",
+            "The person's comments: id, video A/B, version, status (open: to fix; fixed: you fixed it, the person checks; accepted), frame range and time, text, shapes (points are 0..1 of the frame, points_px pixels; a shape of type basis is the 3D pose expected at that point: axes in the camera's space, axis_meaning says which is forward, right and up), replies. Also the videos and versions.",
             json!({
                 "item": { "type": ["integer", "string"], "description": "A clip id of the review folder, or \"all\" for every clip; default: what is on screen" },
                 "status": { "type": "string", "enum": ["open", "fixed", "accepted", "all"], "description": "Only comments with this status (default all)" }
@@ -405,12 +417,33 @@ fn tools() -> Vec<Value> {
         tool(
             "wait_for_user",
             "Wait for the person",
-            "Waits until the person presses \"Send to agent\" in DuoPlayer (their comments are ready), or the timeout.",
+            "Waits until the person sends their comments for fixes in DuoPlayer, or the timeout; returns at once if they did while nobody waited. items: the clips handed over.",
             json!({ "timeout_seconds": { "type": "number", "description": "Default 600, at most 3600" } }),
             &[],
             &ro,
         ),
-        tool("list_items", "Review folder clips", "The clips of the open review folder: id, name, status (new, seen, done), comments, open comments, versions, videos.", json!({}), &[], &ro),
+        tool("list_items", "Review folder clips", "The clips of the open review folder: id, name, status (new, seen, done), comments, open comments, versions, videos, agent (who fixes it), handed_over (sent, delivered, taken: waiting for fixes), updated (what changed since the person last opened it).", json!({}), &[], &ro),
+        tool(
+            "take_item",
+            "Start fixing a clip",
+            "Tells the person that you are at work on a clip handed over. A new version or a comment marked fixed ends it: the clip then says \"Updated by agent\" until the person opens it.",
+            json!({ "id": { "type": "integer" }, "author": { "type": "string", "description": "Who is at work on it (default: you)" } }),
+            &["id"],
+            &rw,
+        ),
+        tool(
+            "assign_agent",
+            "Who fixes a clip",
+            "Sets who fixes a clip, or (without id) every clip of the folder that has no agent of its own: the person gets a button \"Send for fixes: NAME\". With a Zerus session the comments are sent into it.",
+            json!({
+                "id": { "type": "integer", "description": "The clip; none: the whole folder" },
+                "name": { "type": "string" },
+                "session": { "type": "string", "description": "zerus://session?... (yours: hgs self --json)" },
+                "nobody": { "type": "boolean", "description": "Take the assignment away" }
+            }),
+            &[],
+            &rw,
+        ),
         tool("open_item", "Show a clip", "Shows a clip of the review folder to the person.", json!({ "id": { "type": "integer" } }), &["id"], &rw),
         tool(
             "set_item_status",

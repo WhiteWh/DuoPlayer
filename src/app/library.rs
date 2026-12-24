@@ -12,11 +12,11 @@ use serde::{Deserialize, Serialize};
 
 use super::{After, App, Snapshot};
 use crate::decoder::MediaSource;
-use crate::i18n::fill;
+use crate::i18n::{Tr, fill};
 use crate::project::{self, ProjectData};
 use crate::theme::*;
 use crate::widgets::{self, Icon};
-use crate::workspace::{self, Item, Status, Workspace};
+use crate::workspace::{self, Agent, Hand, Item, Status, Update, Workspace};
 
 const ROW_H: f32 = 64.0;
 const THUMB: egui::Vec2 = vec2(96.0, 54.0);
@@ -108,6 +108,42 @@ pub struct LibraryState {
     last_watch: Option<Instant>,
     scroll_to_current: bool,
     pub notice: Option<(String, Instant)>,
+    /// What was updated in the clip on screen when the user opened it: no longer news, but
+    /// still said while it is on screen.
+    pub looked: Option<(u64, Update)>,
+}
+
+/// What an update changed: "v5 · fixed: 2".
+fn update_text(tr: &Tr, u: &Update) -> String {
+    let mut parts = Vec::new();
+    if !u.version.is_empty() {
+        parts.push(u.version.clone());
+    }
+    if u.again {
+        parts.push(tr.update_again.to_owned());
+    }
+    for (n, t) in [(u.fixed, tr.update_fixed), (u.replies, tr.update_replies), (u.comments, tr.update_comments)] {
+        if n > 0 {
+            parts.push(fill(t, &[&n]));
+        }
+    }
+    parts.join(" · ")
+}
+
+/// How long ago `at` (seconds since 1970) was.
+fn ago(tr: &Tr, at: u64) -> String {
+    let m = workspace::now().saturating_sub(at) / 60;
+    match m {
+        0 => tr.just_now.to_owned(),
+        1..60 => fill(tr.minutes_ago, &[&m]),
+        60..1440 => fill(tr.hours_ago, &[&(m / 60)]),
+        _ => fill(tr.days_ago, &[&(m / 1440)]),
+    }
+}
+
+/// An agent's name, short enough for a button.
+fn short(name: &str) -> String {
+    if name.chars().count() > 24 { name.chars().take(23).collect::<String>() + "…" } else { name.to_owned() }
 }
 
 impl App {
@@ -205,7 +241,14 @@ impl App {
     /// Shows another item: saves the one on screen first.
     pub(super) fn select_item(&mut self, id: u64, ctx: &egui::Context) {
         let Some(ws) = &self.library.ws else { return };
-        if ws.current == Some(id) || ws.get(id).is_none() || self.project.modal_open() {
+        if self.project.modal_open() {
+            return;
+        }
+        if ws.current == Some(id) {
+            self.look(id);
+            return;
+        }
+        if ws.get(id).is_none() {
             return;
         }
         // An item with a project of its own: save it, then come back here.
@@ -218,7 +261,20 @@ impl App {
         self.library.scroll_to_current = true;
     }
 
+    /// The user looks at a clip: its update is no longer news.
+    fn look(&mut self, id: u64) {
+        if let Some(u) = self.library.ws.as_mut().and_then(|w| w.get_mut(id)).and_then(|i| i.update.take()) {
+            self.library.looked = Some((id, u));
+        }
+    }
+
     pub(super) fn load_item(&mut self, id: u64, ctx: &egui::Context) {
+        // What came for the clip that was on screen has been seen.
+        if let Some(prev) = self.library.ws.as_ref().and_then(|w| w.current).filter(|&p| p != id) {
+            self.look(prev);
+        }
+        self.library.looked = None;
+        self.look(id);
         let Some(ws) = &self.library.ws else { return };
         let Some(item) = ws.get(id).cloned() else { return };
         dlog!("item {id}: {}", item.name);
@@ -254,8 +310,8 @@ impl App {
         ws.shown()
             .filter(|i| match self.library.filter {
                 Filter::All => true,
-                Filter::ToReview => i.status != Status::Done || Some(i.id) == ws.current,
-                Filter::Done => i.status == Status::Done || Some(i.id) == ws.current,
+                Filter::ToReview => i.to_review() || Some(i.id) == ws.current,
+                Filter::Done => !i.to_review() || Some(i.id) == ws.current,
             })
             .map(|i| i.id)
             .collect()
@@ -282,10 +338,11 @@ impl App {
         let Some(cur) = ws.current else { return };
         if let Some(i) = ws.get_mut(cur) {
             i.status = Status::Done;
+            i.update = None;
         }
         let order: Vec<u64> = ws.shown().map(|i| i.id).collect();
         let at = order.iter().position(|&i| i == cur).unwrap_or(0);
-        let next = order.iter().cycle().skip(at + 1).take(order.len()).copied().find(|&id| ws.get(id).is_some_and(|i| i.status != Status::Done));
+        let next = order.iter().cycle().skip(at + 1).take(order.len()).copied().find(|&id| ws.get(id).is_some_and(Item::to_review));
         match next {
             Some(id) => self.select_item(id, ctx),
             None => self.library.notice = Some((tr.all_reviewed.to_owned(), Instant::now())),
@@ -295,6 +352,9 @@ impl App {
     pub(super) fn set_status(&mut self, id: u64, status: Status) {
         if let Some(i) = self.library.ws.as_mut().and_then(|w| w.get_mut(id)) {
             i.status = status;
+            if status == Status::Done {
+                i.update = None;
+            }
         }
     }
 
@@ -368,6 +428,10 @@ impl App {
                 if added {
                     self.library.previews.clear();
                 }
+                // Not while playing: it asks the disk about every clip.
+                if !self.playing {
+                    ws.rendered_again(hold);
+                }
             }
             ctx.request_repaint_after(SCAN_EVERY);
             for (_, path) in held {
@@ -380,8 +444,20 @@ impl App {
 
     /// A new version of the video on screen: shown next to the one before it, and said so.
     pub(super) fn version_arrived(&mut self, source: MediaSource, author: &str, ctx: &egui::Context) -> String {
+        let before = self.versions.len();
         let label = self.add_version(source, author, None, ctx);
+        // The same file again: the version it is already.
+        let known = before > 0 && self.versions.len() == before;
         self.store_item();
+        if known {
+            if let Some(i) = self.library.ws.as_mut().and_then(|w| w.get_mut(w.current?)) {
+                i.made_by(author);
+            }
+            return label;
+        }
+        if let Some(i) = self.library.ws.as_mut().and_then(|w| w.get_mut(w.current?)) {
+            i.updated(author, |u| u.version = label.clone());
+        }
         let tr = self.tr();
         self.library.notice = Some((fill(tr.new_version, &[&label]), Instant::now()));
         self.library.previews.clear();
@@ -426,6 +502,8 @@ impl App {
 
     /// Saves everything now (on exit).
     pub(super) fn save_all_now(&mut self) {
+        // A comment still being typed is kept too.
+        self.commit_text();
         self.flush_folder();
         let session = self.session();
         #[cfg(debug_assertions)]
@@ -478,6 +556,9 @@ impl App {
                 Some((_, true)) if m.is_some() => {
                     dlog!("reload {}: written again", p.display());
                     self.reopen(i, MediaSource::File(p.clone()), ctx);
+                    if let Some(item) = self.library.ws.as_mut().and_then(|w| w.get_mut(w.current?)) {
+                        item.updated("", |u| u.again = u.version.is_empty());
+                    }
                     (m, false)
                 }
                 _ => (m, false),
@@ -532,13 +613,21 @@ impl App {
         let name = ws.folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| ws.folder.display().to_string());
         let path = ws.folder.display().to_string();
         let total = ws.shown().count();
-        let done = ws.shown().filter(|i| i.status == Status::Done).count();
+        let done = ws.shown().filter(|i| !i.to_review()).count();
+        let updated = ws.shown().filter(|i| i.update.is_some()).count();
         if self.panel_header(ui, &name, &path, tr.close_folder) {
             self.close_folder();
             return;
         }
         ui.add_space(4.0);
-        ui.label(RichText::new(fill(tr.reviewed_of, &[&done, &total])).font(regular(12.5)).color(TEXT_DIM));
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.label(RichText::new(fill(tr.reviewed_of, &[&done, &total])).font(regular(12.5)).color(TEXT_DIM));
+            if updated > 0 {
+                ui.label(RichText::new(" · ").font(regular(12.5)).color(TEXT_DIM));
+                ui.label(RichText::new(fill(tr.updated_n, &[&updated])).font(semibold(12.5)).color(ACCENT_TEXT));
+            }
+        });
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 4.0), Sense::hover());
         ui.painter().rect_filled(r, 2.0, TRACK);
         if total > 0 {
@@ -568,7 +657,7 @@ impl App {
         ui.add_space(6.0);
 
         let ids = self.listed();
-        let agent = self.agent_active();
+        let agent = self.can_hand_off();
         let footer_h = if agent { 86.0 } else { 48.0 };
         let list_h = (ui.available_height() - footer_h).max(ROW_H);
         let current = self.library.ws.as_ref().and_then(|w| w.current);
@@ -612,13 +701,16 @@ impl App {
         if agent {
             ui.add_space(4.0);
             let sent = self.agent.sent_at.is_some_and(|t| t.elapsed() < Duration::from_secs(3));
-            let label = if sent { tr.sent } else { tr.send_agent };
+            let (label, tip) = self.hand_off_label();
+            let label = if sent { tr.sent.to_owned() } else { label };
             let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
             ui.painter().rect_filled(r, 8.0, if resp.hovered() { FIELD_HOVER } else { FIELD });
-            ui.painter().text(r.center(), Align2::CENTER_CENTER, label, regular(13.0), if sent { SUCCESS } else { TEXT });
-            if resp.on_hover_text(tr.send_agent_tip).on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                self.store_item();
-                self.send_to_agent();
+            let mut job = egui::text::LayoutJob::simple_singleline(label, regular(13.0), if sent { SUCCESS } else { TEXT });
+            job.wrap = egui::text::TextWrapping::truncate_at_width(r.width() - 16.0);
+            let g = ui.painter().layout_job(job);
+            ui.painter().galley(r.center() - g.size() / 2.0, g, TEXT);
+            if resp.on_hover_text(tip).on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                self.send_to_agent(ctx);
             }
             if sent {
                 ctx.request_repaint_after(Duration::from_millis(500));
@@ -637,12 +729,58 @@ impl App {
             match a {
                 MenuAction::Status(s) => self.set_status(id, s),
                 MenuAction::Reveal(p) => reveal(&p),
+                MenuAction::HandOff => self.hand_off(id, ctx),
+                MenuAction::Return => {
+                    if let Some(i) = self.library.ws.as_mut().and_then(|w| w.get_mut(id)) {
+                        i.handoff = None;
+                    }
+                }
+                MenuAction::FixedBy(a) => {
+                    if let Some(i) = self.library.ws.as_mut().and_then(|w| w.get_mut(id)) {
+                        i.agent = Some(a);
+                    }
+                }
                 MenuAction::Hide => {
                     if let Some(i) = self.library.ws.as_mut().and_then(|w| w.get_mut(id)) {
                         i.hidden = true;
                     }
                 }
             }
+        }
+    }
+
+    /// Whether there is an agent to hand the comments to: one that fixes the clip on screen, or
+    /// one that talked to the app lately.
+    pub(super) fn can_hand_off(&self) -> bool {
+        self.agent.api.is_some() && (self.agent_active() || self.agent_here().is_some())
+    }
+
+    /// Who fixes the clip on screen.
+    fn agent_here(&self) -> Option<&Agent> {
+        self.library.ws.as_ref()?.agent_of(self.current_item()?)
+    }
+
+    /// The text of the button that hands the comments over, and its tooltip.
+    pub(super) fn hand_off_label(&self) -> (String, String) {
+        let tr = self.tr();
+        match (self.agent_here(), self.current_item()) {
+            (Some(a), Some(i)) => {
+                // How many comments it has not been told about.
+                let live = self.layers.list.iter().chain(self.versions.iter().flat_map(|v| v.layers.iter()));
+                let news = live.filter(|l| l.is_news()).count();
+                let label = if news == 0 && i.handoff.is_some() { tr.hand_off_again } else { tr.hand_off };
+                let count = if news > 0 { format!(" · {news}") } else { String::new() };
+                (fill(label, &[&short(&a.name)]) + &count, fill(tr.hand_off_tip, &[&Self::agent_text(tr, a)]))
+            }
+            _ => (tr.send_agent.to_owned(), tr.send_agent_tip.to_owned()),
+        }
+    }
+
+    /// An agent's name and the session the comments really go to.
+    fn agent_text(tr: &Tr, a: &Agent) -> String {
+        match crate::zerus::session_name(&a.session) {
+            Some(s) => format!("{} ({})", a.name, fill(tr.hand_off_session, &[&s])),
+            None => a.name.clone(),
         }
     }
 
@@ -704,10 +842,16 @@ impl App {
         }
         let x = tr_rect.right() + 10.0;
         let right = rect.right() - 26.0;
+        // News from the agent, or that the clip is with it: a line of its own.
+        let ws = self.library.ws.as_ref().unwrap();
+        let fixer = ws.agent_of(&item).cloned();
+        let looked = self.library.looked.as_ref().filter(|(i, _)| current && *i == id).map(|(_, u)| u);
+        let news = item.update.as_ref().or(looked);
+        let y = rect.center().y - if news.is_some() || item.handoff.is_some() { 9.0 } else { 0.0 };
         let mut job = egui::text::LayoutJob::simple_singleline(item.name.clone(), semibold(13.0), if missing { TEXT_DIM } else { TEXT });
         job.wrap = egui::text::TextWrapping::truncate_at_width(right - x);
         let g = p.layout_job(job);
-        p.galley(pos2(x, rect.center().y - 17.0), g, TEXT);
+        p.galley(pos2(x, y - 17.0), g, TEXT);
         let mut parts = Vec::new();
         if let Some((_, _, d)) = shot {
             parts.push(widgets::fmt_time(d, 0));
@@ -727,7 +871,54 @@ impl App {
         let mut job = egui::text::LayoutJob::simple_singleline(parts.join(" · "), regular(12.0), if missing { DANGER } else { TEXT_DIM });
         job.wrap = egui::text::TextWrapping::truncate_at_width(right - x);
         let g = p.layout_job(job);
-        p.galley(pos2(x, rect.center().y + 3.0), g, TEXT_DIM);
+        p.galley(pos2(x, y + 1.0), g, TEXT_DIM);
+        let mut tips = Vec::new();
+        if let Some(u) = news {
+            let by_agent = !u.by.is_empty() || fixer.is_some();
+            let title = if by_agent { tr.updated_by_agent } else { tr.updated };
+            let what = update_text(tr, u);
+            let who = if u.by.is_empty() { String::new() } else { format!(" ({})", u.by) };
+            tips.push(format!("{title}{who}: {what}, {}", ago(tr, u.at)));
+            let line = rect.center().y + 18.0;
+            let fresh = item.update.is_some();
+            let g = p.layout_no_wrap(title.to_owned(), semibold(11.0), if fresh { BG } else { ACCENT_TEXT });
+            let pill = Rect::from_min_size(pos2(x, line - 8.0), vec2(g.size().x + 12.0, 16.0));
+            p.rect_filled(pill, 8.0, if fresh { ACCENT } else { ACCENT.gamma_multiply(0.18) });
+            p.galley(pill.center() - g.size() / 2.0, g, TEXT);
+            let left = rect.right() - 6.0 - pill.right() - 6.0;
+            if left > 24.0 {
+                let mut job = egui::text::LayoutJob::simple_singleline(what, regular(11.5), ACCENT_TEXT);
+                job.wrap = egui::text::TextWrapping::truncate_at_width(left);
+                let g = p.layout_job(job);
+                p.galley(pos2(pill.right() + 6.0, line - g.size().y / 2.0), g, TEXT);
+            }
+        }
+        if let Some(h) = &item.handoff {
+            let who = match (&fixer, h.by.is_empty()) {
+                (_, false) => h.by.clone(),
+                (Some(a), _) => a.name.clone(),
+                _ => tr.agents.to_owned(),
+            };
+            let (t, color) = match h.state {
+                Hand::Taken => (tr.handed_taken, ACCENT_TEXT),
+                Hand::Unconfirmed => (tr.handed_unsure, DANGER),
+                _ if !h.error.is_empty() => (tr.handed_failed, DANGER),
+                _ => (tr.handed, TEXT_DIM),
+            };
+            let text = fill(t, &[&who]);
+            tips.push(format!("{text}, {}", ago(tr, h.at)));
+            if !h.error.is_empty() {
+                tips.push(fill(if h.state == Hand::Unconfirmed { tr.handed_unsure_tip } else { tr.handed_failed_tip }, &[&h.error]));
+            }
+            if news.is_none() {
+                let mut job = egui::text::LayoutJob::simple_singleline(text, regular(12.0), color);
+                job.wrap = egui::text::TextWrapping::truncate_at_width(rect.right() - 6.0 - x);
+                let g = p.layout_job(job);
+                p.galley(pos2(x, rect.center().y + 18.0 - g.size().y / 2.0), g, color);
+            }
+        } else if let Some(a) = &fixer {
+            tips.push(fill(tr.fixes_clip, &[&Self::agent_text(tr, a)]));
+        }
         let mark = pos2(rect.right() - 13.0, rect.center().y);
         match item.status {
             Status::New => {
@@ -747,14 +938,34 @@ impl App {
             MediaSource::File(p) => p.display().to_string(),
             MediaSource::Region { file, .. } => file.display().to_string(),
         });
-        let resp = resp.on_hover_text(format!("{}\n{tip}\n{hover}", item.name));
+        tips.push(tip.to_owned());
+        let resp = resp.on_hover_text(format!("{}\n{}\n{hover}", item.name, tips.join("\n")));
         let mut action = None;
         let file = self.library.ws.as_ref().and_then(|w| w.project_path(&item)).or_else(|| match &preview {
             Some(MediaSource::File(p)) => Some(p.clone()),
             _ => None,
         });
+        let fixers = self.library.ws.as_ref().map(|w| w.agents()).unwrap_or_default();
+        let hand = self.agent.api.is_some();
         resp.context_menu(|ui| {
             ui.set_min_width(200.0);
+            if let Some(a) = fixer.as_ref().filter(|_| hand) {
+                let t = if item.handoff.is_some() { tr.hand_off_again } else { tr.hand_off };
+                if widgets::menu_item(ui, None, &fill(t, &[&short(&a.name)]), "", false).clicked() {
+                    action = Some(MenuAction::HandOff);
+                }
+            }
+            if item.handoff.is_some() && widgets::menu_item(ui, None, tr.hand_off_cancel, "", false).clicked() {
+                action = Some(MenuAction::Return);
+            }
+            // Several agents in the folder: who fixes this clip.
+            if fixers.len() > 1 {
+                for a in &fixers {
+                    if widgets::menu_item(ui, None, &fill(tr.fixes_clip, &[&short(&a.name)]), "", fixer.as_ref() == Some(a)).clicked() {
+                        action = Some(MenuAction::FixedBy(a.clone()));
+                    }
+                }
+            }
             if item.status == Status::Done {
                 if widgets::menu_item(ui, None, tr.mark_not_done, "", false).clicked() {
                     action = Some(MenuAction::Status(Status::Seen));
@@ -872,6 +1083,11 @@ enum MenuAction {
     Status(Status),
     Reveal(PathBuf),
     Hide,
+    /// To the agent that fixes it.
+    HandOff,
+    /// No longer handed over.
+    Return,
+    FixedBy(Agent),
 }
 
 /// Shows a file in Explorer.

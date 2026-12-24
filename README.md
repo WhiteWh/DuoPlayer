@@ -29,6 +29,7 @@ DuoPlayer checks for new versions at startup. When there is one, an **Update** b
     - drag a range end to change it, or double-click it to type a frame;
     - drag the bar to move the whole layer.
   - The list can be collapsed. It shows three layers before it scrolls; drag its top edge to show more.
+- **3D basis**: put colored X, Y and Z axes with a box on a point of a frame to show how something should be turned there. Drag a ring to turn it around that axis (Shift: in steps of 15°), the tip of an axis to aim it, a square to stretch the box, the box itself to move it, or anywhere else to turn it freely. The axes stay in the middle of the box. Pick whose axes they are (Unreal, Unity, Blender or Maya): the tool says which one is forward, right and up, and the pose stays the same when you switch. The next basis starts in the pose of the last one, so a motion can be set out frame by frame. Agents read it as numbers.
 - **Projects (`.duo`)**: a project keeps both videos, their trim and speed, the view and the layers. You can save it in two ways:
   - with links to the video files, which gives a tiny file;
   - with the videos embedded, which gives one portable file. The videos play straight from it.
@@ -68,7 +69,7 @@ DuoPlayer checks for new versions at startup. When there is one, an **Update** b
 | S | swap A and B |
 | L | loop |
 | D | drawing on / off |
-| P / A / T / E | pen / arrow / text / eraser |
+| P / A / R / T / E | pen / arrow / 3D basis / text / eraser |
 | Ctrl + Z / Ctrl + Y | undo / redo drawing |
 | Ctrl + N / O / S | new / open / save project |
 | Ctrl + Shift + S | save project as |
@@ -95,6 +96,9 @@ When an agent renders a batch of variants, or a colleague sends a pile of shots,
 - **Done — next clip** (Ctrl + Enter) marks the clip as reviewed and opens the next one still to review. PgUp / PgDn move through the list. The filters show all clips, the ones still to review, or the reviewed ones; right-click a clip to change its mark, show it in Explorer or take it off the list.
 - An agent can add clips of two videos to compare (before / after) with `duo add`.
 - Files named like an earlier one plus a version number — `walk.mp4`, `walk_v2.mp4`, `walk_v3.mp4` (also `-v2`, `.v2`, ` v2`) — are one clip with several versions. A new version that appears in the folder is shown as B next to the previous one as A.
+
+- **Send for fixes**: when a clip has an agent that fixes it, the button under the list (and in the layer list) sends that clip's comments to it: only the ones it has not got yet, their number is on the button. The clip then says who has it. See [Who fixes a clip](#who-fixes-a-clip).
+- **Updated by agent** on a clip: a new version came, or its comments were marked fixed or answered, since you last opened it. Hover over the clip to see what changed and when. The mark goes out once you open the clip.
 
 Everything is saved in the folder as you go, in `duoplayer-review.json`, so whoever made the clips can read your comments there or through `duo`. A `.duo` project in the folder keeps its own state in its own file.
 
@@ -134,7 +138,7 @@ An agent does the checking through `duo` or MCP: it imports the events, looks fo
 
 DuoPlayer is meant for polishing animations together with an AI agent: you watch and comment, the agent reads the comments, fixes the animation and renders it again.
 
-1. Open the rendered animation in DuoPlayer and comment it: draw on the frames, add text comments (T), each on the range of frames it is about.
+1. Open the rendered animation in DuoPlayer and comment it: draw on the frames, add text comments (T). A comment starts on the one frame you make it on; drag its end in the layer list to cover more.
 2. In Help, press **Copy instructions for the agent** and paste them into the chat with your agent. They tell it where `duo.exe` is and how to use it.
 3. When your comments are ready, press **Send to agent** in the layer list. The agent, waiting with `duo wait --sent`, gets them.
 4. The agent renders the fix as a new file (`walk_v2.mp4`) and adds it with `duo version` (in a review folder it is picked up by itself). It appears as B next to the version you commented as A. The agent marks the comments it fixed with `duo fixed ID --note "..."`; you check them and accept them or open them again, then send the next round.
@@ -142,6 +146,15 @@ DuoPlayer is meant for polishing animations together with an AI agent: you watch
 An agent can also render over the same file and run `duo reload` (DuoPlayer notices a re-rendered file by itself within a few seconds): the video is reopened and your comments stay. Its own comments are drawn in cyan.
 
 With many clips, the agent renders them into one folder and you review it (see [Reviewing a folder of clips](#reviewing-a-folder-of-clips)): `duo open FOLDER` opens it for you, `duo items` shows what you have reviewed, and `duo comments --all` / `duo shots --all` collect your comments on every clip.
+
+### Who fixes a clip
+
+In a review folder the agent can put its name on the button you send clips with: `duo assign --folder --to "Animator"` for the whole folder, `duo assign ID --to "Jumps"` for one clip. When you press **Send for fixes: Animator**, the clip is noted as sent (in the folder's file, so it is not lost when nobody is waiting) and:
+
+- with a Zerus (`hgs`) session bound to the name (`--session self`, or its `zerus://session?...` reference), DuoPlayer sends the comments into that session as a message: the clip, its versions, each new comment with its frames and text, and which of them were made on an older version. It is found by its conversation, so it can have been started again since. When Zerus can not confirm the delivery the clip says so, and nothing is sent twice by itself;
+- without one, the agent gets it with `duo wait --sent`, also when you sent the clip before it started to wait.
+
+`duo take ID` shows you that the agent is at work on the clip. A new version or `duo fixed` ends the round, and the clip says **Updated by agent**.
 
 DuoPlayer keeps the video files open for reading only and lets other programs write them, so the animation can be rendered over the file while it is open.
 
@@ -155,7 +168,9 @@ Run `duo help` for the full list. Everything prints JSON.
 | `duo comments [--text] [--open]` | the videos, versions and every comment: video A/B, version, status, frame range, time, text, shapes, replies (`--open`: only those still to fix) |
 | `duo shots --out DIR [--ends] [--clean] [--open]` | `DIR/comments.json` and a PNG of each comment on its first frame (`--ends`: also its last frame; `--clean`: also without drawings) |
 | `duo shot --video A --frame 120 --out f.png` | any frame as PNG, with or without the comments (`--layers all\|none`) |
-| `duo wait --sent` | waits until you press **Send to agent** |
+| `duo wait --sent` | waits until you send comments for fixes; prints the clips sent |
+| `duo assign ID\|--folder --to NAME [--session self]` | who fixes a clip, or the folder's clips (`--nobody`: takes it away) |
+| `duo take ID [--author NAME]` | shows you that the agent is at work on the clip |
 | `duo wait` | waits until the comments change |
 | `duo comment --video A --frames 40-60 --text "..." [--at X,Y] [--arrow X0,Y0,X1,Y1]` | adds a comment; `\n` in the text starts a new line, and long lines wrap at the edge of the picture |
 | `duo delete ID` | removes a comment |
@@ -166,7 +181,7 @@ Run `duo help` for the full list. Everything prints JSON.
 | `duo open FILE [FILE]` / `duo reload` | opens videos or a project / reopens the videos from disk |
 | `duo seek --video A --frame N`, `duo play`, `duo pause` | moves the playhead, plays |
 | `duo open FOLDER` | opens a folder of clips to review |
-| `duo items [--text]` | the folder's clips: id, name, status (`new`, `seen`, `done`), comments, open comments, versions, videos |
+| `duo items [--text]` | the folder's clips: id, name, status (`new`, `seen`, `done`), comments, open comments, versions, videos, who fixes it, sent for fixes, updated |
 | `duo add A.mp4 [B.mp4] [--name N] [--open]` | adds a clip of one or two videos (A and B) to the folder |
 | `duo item ID [--status new\|seen\|done]` | opens that clip for the person, or sets its status |
 | `duo beats import FILE [--replace]` | puts a list of events on video A as beats (see [beats](#checking-a-recording-against-a-reference-beats)) |
@@ -179,7 +194,7 @@ Run `duo help` for the full list. Everything prints JSON.
 | `--beat ID` | `seek` (on A and B together; Compare comes on without the sync by beats), `shot` (A and B side by side) and `comment` (on the beat's frames) about a beat |
 | `--item ID`, `--all` | `comments`, `shots`, `shot`, `comment`, `delete`, `fixed`, `reply`, `version`, `compare`, `beats` and `beat` work on another clip; `comments` and `shots` on all of them (`shots --all`: a subfolder per clip) |
 
-Coordinates are fractions of the video frame, `[0,0]` at the top left and `[1,1]` at the bottom right; comments also give them in pixels of the video (`points_px`). Frame numbers count from 0.
+Coordinates are fractions of the video frame, `[0,0]` at the top left and `[1,1]` at the bottom right; comments also give them in pixels of the video (`points_px`). A mark of type `basis` is a pose the person expects at that point: `system` and `axis_meaning` (whose axes, and which is forward, right and up), `axes` (each axis as [right, up, towards the viewer] on the picture), `on_picture` (the same in words) and `box`. Frame numbers count from 0.
 
 ### MCP server
 

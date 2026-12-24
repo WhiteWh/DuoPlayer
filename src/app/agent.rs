@@ -2,6 +2,7 @@
 //! carries out what agents ask.
 
 use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -12,15 +13,39 @@ use crate::theme::SLOT_NAMES;
 use crate::api::{Command, NewComment, NewMark, SharedFolder, SharedItem, comments_json, source_json, versions_json};
 use crate::beats::{self, Beat};
 use crate::compare::Gaps;
-use crate::workspace::Status;
+use crate::i18n::{Tr, fill};
+use crate::zerus::Outcome;
+use crate::workspace::{self, Agent, Hand, Handoff, Item, Status, Update};
 use crate::decoder::MediaSource;
 use crate::export::Input;
 use crate::layers::{Layer, Mark, Reply, State, Tool};
-use crate::project::ViewMode;
+use crate::project::{ProjectData, ViewMode};
 
 /// Colour of an agent's comments unless it picks one: cyan, unlike the user's red.
 const AGENT_COLOR: [u8; 4] = [90, 200, 250, 255];
 const REFRESH: Duration = Duration::from_millis(100);
+
+#[derive(Clone, PartialEq)]
+struct SeenItem {
+    id: u64,
+    status: Status,
+    comments: (usize, usize),
+    hidden: bool,
+    agent: Option<Agent>,
+    handoff: Option<Handoff>,
+    update: Option<Update>,
+}
+
+/// How a message to an agent's session went.
+struct Delivery {
+    folder: PathBuf,
+    item: u64,
+    /// When it was handed over.
+    at: u64,
+    /// The comments it told about, and what they said.
+    comments: Vec<(u64, u32)>,
+    outcome: Outcome,
+}
 
 /// What makes the comments' revision go up.
 #[derive(Clone, PartialEq, Default)]
@@ -29,7 +54,7 @@ pub struct Seen {
     versions: Vec<crate::project::Version>,
     videos: [(Option<MediaSource>, bool, u64); 2],
     /// The review folder: which clip is on screen, and each one's status and comments.
-    items: Option<(Option<u64>, Vec<(u64, Status, (usize, usize), bool)>)>,
+    items: Option<(Option<u64>, Option<Agent>, Vec<SeenItem>)>,
     beats: (Vec<Beat>, bool),
 }
 
@@ -40,6 +65,97 @@ pub struct AgentState {
     published: Option<Instant>,
     /// When the user last sent the comments, to show it.
     pub sent_at: Option<Instant>,
+    /// Tell the agents that wait, once what was handed over is published.
+    announce: bool,
+    /// Messages on their way to agents' sessions.
+    deliveries: Option<(Sender<Delivery>, Receiver<Delivery>)>,
+}
+
+/// The longest a comment's text gets in a message to a session, and the most comments in one.
+const MSG_TEXT: usize = 400;
+const MSG_COMMENTS: usize = 30;
+
+/// The comments to fix in a clip, each with the version (or video) it is on.
+fn open_comments(data: &ProjectData) -> Vec<(&Layer, &str)> {
+    let on_screen = data.layers.iter().map(|l| (l, data.shown_label(l.slot.min(1)).unwrap_or(SLOT_NAMES[l.slot.min(1)])));
+    let pooled = data.versions.iter().filter(|v| v.video.is_some()).flat_map(|v| v.layers.iter().map(move |l| (l, v.label.as_str())));
+    on_screen.chain(pooled).filter(|(l, _)| l.state.is_open()).collect()
+}
+
+/// What a session is told about a clip handed over: where it is and the new comments (all the
+/// open ones when none is new); and which comments those are.
+fn handoff_message(tr: &Tr, folder: &std::path::Path, id: u64, name: &str, data: &ProjectData) -> (String, Vec<(u64, u32)>) {
+    let newest = data.versions.last().map(|v| v.label.as_str());
+    let mut out = fill(tr.msg_head, &[&name, &folder.display(), &id, &newest.map(|l| fill(tr.msg_version, &[&l])).unwrap_or_default()]);
+    let shown: Vec<String> = (0..2)
+        .filter_map(|i| {
+            let s = data.slots[i].as_ref()?;
+            Some(format!("{} = {}", SLOT_NAMES[i], data.shown_label(i).map_or_else(|| s.name.clone(), |l| format!("{l} ({})", s.name))))
+        })
+        .collect();
+    if !shown.is_empty() {
+        out.push('\n');
+        out.push_str(&fill(tr.msg_shown, &[&shown.join(", ")]));
+    }
+    let open = open_comments(data);
+    let any_new = open.iter().any(|(l, _)| l.is_news());
+    let (told, known): (Vec<_>, Vec<_>) = open.into_iter().partition(|(l, _)| !any_new || l.is_news());
+    out.push_str("\n\n");
+    out.push_str(&match (told.is_empty(), any_new) {
+        (true, _) => tr.msg_no_comments.to_owned(),
+        (_, true) => fill(tr.msg_new_comments, &[&told.len()]),
+        _ => fill(tr.msg_comments, &[&told.len()]),
+    });
+    // One line each, whatever is in the text.
+    let line = |t: &str| {
+        let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
+        if t.chars().count() > MSG_TEXT { t.chars().take(MSG_TEXT).collect::<String>() + "…" } else { t }
+    };
+    for (l, video) in told.iter().take(MSG_COMMENTS) {
+        let texts: Vec<&str> = l.marks.iter().filter(|m| m.tool == Tool::Text).map(|m| m.text.as_str()).collect();
+        let drawn = l.marks.iter().any(|m| m.tool != Tool::Text && m.basis.is_none());
+        let mut t = line(&texts.join(" / "));
+        if t.is_empty() {
+            // The name the person gave it says what it is about.
+            t = line(&l.name);
+        }
+        for r in &l.replies {
+            let who = if r.author.is_empty() { tr.you_user } else { r.author.as_str() };
+            t.push_str(&format!(" | {who}: {}", line(&r.text)));
+        }
+        if !l.author.is_empty() {
+            t = format!("{} — {t}", l.author);
+        }
+        if drawn {
+            t = format!("{t} {}", if texts.is_empty() { tr.msg_drawing } else { tr.msg_and_drawing });
+        }
+        for b in l.marks.iter().filter_map(|m| m.basis.as_ref()) {
+            let [x, y] = b.at.map(|v| (v * 100.0).round());
+            t = format!("{t} | {}", fill(tr.msg_basis, &[&x, &y, &b.system.name(), &b.axis_names(tr.basis_axis_words), &b.facing(tr.basis_words)]));
+        }
+        // Made on an older version: said, or it is taken for one about the newest.
+        let on = match newest {
+            Some(n) if n != *video => fill(tr.msg_old, &[video, &n]),
+            _ => (*video).to_owned(),
+        };
+        out.push('\n');
+        out.push_str(&fill(tr.msg_comment, &[&l.id, &on, &l.frames(), &t.trim()]));
+    }
+    if told.len() > MSG_COMMENTS {
+        out.push('\n');
+        out.push_str(&fill(tr.msg_more, &[&(told.len() - MSG_COMMENTS), &id]));
+    }
+    if !known.is_empty() {
+        out.push('\n');
+        out.push_str(&fill(tr.msg_known, &[&known.iter().map(|(l, _)| format!("#{}", l.id)).collect::<Vec<_>>().join(", ")]));
+    }
+    out.push_str("\n\n");
+    // Where the tool is: the session may never have used it.
+    if let Some(duo) = std::env::current_exe().ok().map(|e| e.with_file_name(crate::update::CLI_ASSET)).filter(|p| p.is_file()) {
+        out.push_str(&format!("duo: \"{}\"\n", duo.display()));
+    }
+    out.push_str(&fill(tr.msg_steps, &[&id, &id, &id, &id]));
+    (out, told.iter().map(|(l, _)| (l.id, l.says())).collect())
 }
 
 fn parse_color(s: &str) -> Option<[u8; 4]> {
@@ -67,6 +183,7 @@ fn parse_tool(s: &str) -> Option<Tool> {
 impl App {
     /// Carries out the agents' requests and publishes what changed. Runs every frame.
     pub(super) fn api_sync(&mut self, ctx: &egui::Context) {
+        self.poll_deliveries();
         let Some(api) = &self.agent.api else { return };
         let commands: Vec<Command> = api.commands.try_iter().collect();
         for c in commands {
@@ -79,12 +196,23 @@ impl App {
                 let s = &self.slots[i];
                 (s.source.clone(), s.ready(), s.duration().to_bits())
             }),
-            items: self.library.ws.as_ref().map(|w| (w.current, w.items.iter().map(|i| (i.id, i.status, i.comments(), i.hidden)).collect())),
+            items: self.library.ws.as_ref().map(|w| {
+                let item = |i: &Item| SeenItem {
+                    id: i.id,
+                    status: i.status,
+                    comments: i.comments(),
+                    hidden: i.hidden,
+                    agent: i.agent.clone(),
+                    handoff: i.handoff.clone(),
+                    update: i.update.clone(),
+                };
+                (w.current, w.agent.clone(), w.items.iter().map(item).collect())
+            }),
             beats: (self.beats.list.clone(), self.beats.sync),
         };
         let changed = self.agent.seen.as_ref() != Some(&seen);
         let due = self.agent.published.is_none_or(|t| t.elapsed() >= REFRESH);
-        if !changed && !due {
+        if !changed && !due && !self.agent.announce {
             return;
         }
         let state = self.api_state();
@@ -107,6 +235,7 @@ impl App {
             self.library.ws.as_ref().map(|w| SharedFolder {
                 path: w.folder.clone(),
                 current: w.current,
+                agent: w.agent.clone(),
                 items: w
                     .shown()
                     .map(|i| SharedItem {
@@ -114,6 +243,9 @@ impl App {
                         name: i.name.clone(),
                         status: i.status,
                         added_by: i.added_by.clone(),
+                        agent: w.agent_of(i).cloned(),
+                        handoff: i.handoff.clone(),
+                        update: i.update.clone(),
                         project: w.project_path(i),
                         data: i.data.clone(),
                         sources: w.sources(i),
@@ -122,6 +254,7 @@ impl App {
             })
         });
         let layer_n = self.tr().layer_n;
+        let announce = std::mem::take(&mut self.agent.announce);
         let api = self.agent.api.as_ref().unwrap();
         api.with(|s| {
             s.state = state;
@@ -134,6 +267,9 @@ impl App {
                 s.beats = seen.beats.0.clone();
                 s.revision += 1;
             }
+            if announce {
+                s.handoff += 1;
+            }
         });
         if changed {
             self.agent.seen = Some(seen);
@@ -141,11 +277,103 @@ impl App {
         self.agent.published = Some(Instant::now());
     }
 
-    /// The user hands the comments to the agent.
-    pub(super) fn send_to_agent(&mut self) {
-        if let Some(api) = &self.agent.api {
-            api.with(|s| s.handoff += 1);
-            self.agent.sent_at = Some(Instant::now());
+    /// The user hands the comments to the agent: those of the clip on screen in a review folder.
+    pub(super) fn send_to_agent(&mut self, ctx: &egui::Context) {
+        if self.agent.api.is_none() {
+            return;
+        }
+        match self.current_item().map(|i| i.id) {
+            Some(id) => self.hand_off(id, ctx),
+            None => {
+                self.agent.announce = true;
+                self.agent.sent_at = Some(Instant::now());
+            }
+        }
+    }
+
+    /// The user hands a clip of the review folder to the agent that fixes it. It is noted in
+    /// the folder's file, told to the agents that wait, and sent to the agent's session. Only
+    /// ever done by the user: agents must not send each other messages in their name.
+    pub(super) fn hand_off(&mut self, id: u64, ctx: &egui::Context) {
+        // A comment still being typed goes too.
+        self.commit_text();
+        self.store_item();
+        let tr = self.tr();
+        let on_screen = self.library.ws.as_ref().is_some_and(|w| w.current == Some(id)) && !self.in_review_item();
+        let live = on_screen.then(|| self.project_data());
+        let Some(ws) = &mut self.library.ws else { return };
+        let Some(item) = ws.get(id) else { return };
+        let session = ws.agent_of(item).map(|a| a.session.clone()).filter(|s| crate::zerus::is_session(s));
+        let at = workspace::now();
+        let data = live.or_else(|| item.data.clone()).or_else(|| crate::project::load(&ws.project_path(item)?).ok().map(|l| l.data));
+        let empty = || ProjectData::new(ViewMode::Single, 0.5, true, [None, None], Vec::new());
+        let (text, comments) = handoff_message(tr, &ws.folder, id, &item.name, &data.unwrap_or_else(empty));
+        // With no session to send to, the agent reads the comments itself.
+        let told = if session.is_none() { comments.clone() } else { Vec::new() };
+        if let Some(session) = session {
+            let tx = self.agent.deliveries.get_or_insert_with(channel).0.clone();
+            let (folder, ctx) = (ws.folder.clone(), ctx.clone());
+            std::thread::spawn(move || {
+                let outcome = crate::zerus::send(&session, &text);
+                let _ = tx.send(Delivery { folder, item: id, at, comments, outcome });
+                ctx.request_repaint();
+            });
+        }
+        let Some(item) = ws.get_mut(id) else { return };
+        item.handoff = Some(Handoff { at, ..Default::default() });
+        item.update = None;
+        self.library.looked = self.library.looked.take().filter(|(i, _)| *i != id);
+        self.mark_told(id, &told);
+        self.agent.announce = true;
+        self.agent.sent_at = Some(Instant::now());
+    }
+
+    /// Notes which comments of a clip its agent was told about, and what they said.
+    fn mark_told(&mut self, item: u64, comments: &[(u64, u32)]) {
+        let mark = |l: &mut Layer| {
+            if let Some((_, says)) = comments.iter().find(|(id, _)| *id == l.id) {
+                l.sent = *says;
+            }
+        };
+        let Some(ws) = &mut self.library.ws else { return };
+        if ws.current == Some(item) {
+            self.layers.list.iter_mut().for_each(mark);
+            self.versions.iter_mut().flat_map(|v| v.layers.iter_mut()).for_each(mark);
+        } else if let Some(d) = ws.get_mut(item).and_then(|i| i.data.as_mut()) {
+            d.layers.iter_mut().for_each(mark);
+            d.versions.iter_mut().flat_map(|v| v.layers.iter_mut()).for_each(mark);
+        }
+    }
+
+    /// Notes how the messages to sessions went.
+    fn poll_deliveries(&mut self) {
+        let Some((_, rx)) = &self.agent.deliveries else { return };
+        for d in rx.try_iter().collect::<Vec<_>>() {
+            if self.library.ws.as_ref().is_none_or(|w| w.folder != d.folder) {
+                continue;
+            }
+            if d.outcome == Outcome::Delivered {
+                self.mark_told(d.item, &d.comments);
+            }
+            let ws = self.library.ws.as_mut().unwrap();
+            // Taken or updated meanwhile, or handed over once more: that is what counts now.
+            let Some(h) = ws.get_mut(d.item).and_then(|i| i.handoff.as_mut()).filter(|h| h.at == d.at && h.state == Hand::Sent) else { continue };
+            match d.outcome {
+                Outcome::Delivered => h.state = Hand::Delivered,
+                Outcome::Unconfirmed(e) => {
+                    h.state = Hand::Unconfirmed;
+                    h.error = e.chars().take(300).collect();
+                }
+                Outcome::Failed(e) => h.error = e.chars().take(300).collect(),
+            }
+        }
+    }
+
+    /// Notes what an agent changed in clip `item`, or in the one on screen.
+    fn agent_updated(&mut self, item: Option<u64>, by: &str, change: impl FnOnce(&mut Update)) {
+        let Some(ws) = &mut self.library.ws else { return };
+        if let Some(i) = item.or(ws.current).and_then(|id| ws.get_mut(id)) {
+            i.updated(by, change);
         }
     }
 
@@ -264,10 +492,14 @@ impl App {
             }
             Command::AddComment(c, reply) => {
                 let current = self.library.ws.as_ref().and_then(|w| w.current);
+                let (item, by) = (c.item, c.author.clone().unwrap_or_default());
                 let r = match c.item {
                     Some(id) if Some(id) != current => self.add_item_comment(id, c),
                     _ => self.add_agent_comment(c),
                 };
+                if r.is_ok() {
+                    self.agent_updated(item, &by, |u| u.comments += 1);
+                }
                 let _ = reply.send(r);
             }
             Command::Delete { id, item, reply } => {
@@ -306,14 +538,48 @@ impl App {
             Command::SelectItem(id, reply) => {
                 let found = self.library.ws.as_ref().is_some_and(|w| w.get(id).is_some());
                 if found {
+                    // An agent shows it: whether the person has looked at the update is not known.
+                    let update = self.library.ws.as_ref().and_then(|w| w.get(id)).and_then(|i| i.update.clone());
                     self.select_item(id, ctx);
+                    if let (Some(u), Some(i)) = (update, self.library.ws.as_mut().and_then(|w| w.get_mut(id))) {
+                        i.update = Some(u);
+                    }
                 }
                 let _ = reply.send(found);
             }
-            Command::SetStatus(id, status, reply) => {
-                let found = self.library.ws.as_ref().is_some_and(|w| w.get(id).is_some());
-                self.set_status(id, status);
+            Command::SetItem { id, status, agent, taken, reply } => {
+                let item = self.library.ws.as_mut().and_then(|w| w.get_mut(id));
+                let found = item.is_some();
+                if let Some(i) = item {
+                    if let Some(s) = status {
+                        i.status = s;
+                    }
+                    if let Some(a) = agent {
+                        i.agent = a;
+                    }
+                    if let Some(by) = taken {
+                        let h = i.handoff.get_or_insert_with(|| Handoff { at: workspace::now(), ..Default::default() });
+                        h.state = Hand::Taken;
+                        h.by = by;
+                        h.error.clear();
+                    }
+                }
                 let _ = reply.send(found);
+            }
+            Command::FolderAgent(agent, reply) => {
+                let ws = self.library.ws.as_mut();
+                let _ = reply.send(ws.is_some());
+                if let Some(ws) = ws {
+                    ws.agent = agent;
+                }
+            }
+            Command::Delivered(ids) => {
+                for id in ids {
+                    if let Some(h) = self.library.ws.as_mut().and_then(|w| w.get_mut(id)).and_then(|i| i.handoff.as_mut()).filter(|h| h.state == Hand::Sent) {
+                        h.state = Hand::Delivered;
+                        h.error.clear();
+                    }
+                }
             }
             Command::AddItem { videos, name, author, open, reply } => {
                 let Some(ws) = &mut self.library.ws else {
@@ -327,7 +593,14 @@ impl App {
                 let _ = reply.send(Ok(id));
             }
             Command::Resolve { id, item, state, note, author, reply } => {
-                let _ = reply.send(self.resolve_comment(id, item, state, note, author));
+                let by = author.clone();
+                let r = self.resolve_comment(id, item, state, note, author);
+                match (&r, state) {
+                    (Ok(()), Some(State::Fixed)) => self.agent_updated(item, &by, |u| u.fixed += 1),
+                    (Ok(()), None) => self.agent_updated(item, &by, |u| u.replies += 1),
+                    _ => {}
+                }
+                let _ = reply.send(r);
             }
             Command::AddVersion { item, video, author, reply } => {
                 let current = self.library.ws.as_ref().and_then(|w| w.current);
@@ -633,7 +906,7 @@ impl App {
         if let Some(text) = c.text.as_deref().filter(|t| !t.trim().is_empty()) {
             let at = c.at.unwrap_or([0.04, 0.06]);
             let size = c.size.unwrap_or(0.04).clamp(0.01, 0.3);
-            marks.push(Mark { tool: Tool::Text, points: vec![[at[0].clamp(0.0, 0.98), at[1].clamp(0.0, 0.98)]], color, width: size, text: text.to_owned() });
+            marks.push(Mark { tool: Tool::Text, points: vec![[at[0].clamp(0.0, 0.98), at[1].clamp(0.0, 0.98)]], color, width: size, text: text.to_owned(), basis: None });
         }
         for m in &c.marks {
             marks.push(self.agent_mark(m, color, c.size)?);
@@ -667,7 +940,7 @@ impl App {
         };
         let width = m.width.or(size).unwrap_or(if tool == Tool::Text { 0.04 } else { 0.0065 }).clamp(0.001, 0.3);
         let points = m.points.iter().map(|p| [p[0].clamp(-0.5, 1.5), p[1].clamp(-0.5, 1.5)]).collect();
-        Ok(Mark { tool, points, color, width, text })
+        Ok(Mark { tool, points, color, width, text, basis: None })
     }
 
     /// What to start the app with again after an update: the project, else the videos.
@@ -685,5 +958,51 @@ impl App {
                 _ => None,
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_message_names_the_clip_and_its_open_comments() {
+        let mark = |tool, text: &str| Mark { tool, points: vec![[0.1, 0.1], [0.2, 0.2]], color: [255; 4], width: 0.01, text: text.into(), basis: None };
+        let basis = Mark::of_basis(crate::basis::Basis::new([0.25, 0.5], crate::basis::System::Unreal), 0.01);
+        let open = Layer { name: "Layer".into(), marks: vec![mark(Tool::Text, "the hammer\ngoes into the ground"), mark(Tool::Arrow, "")], ..Layer::new(7, 0, 226, 239) };
+        let drawn = Layer { name: "Pose".into(), marks: vec![mark(Tool::Pen, ""), basis], replies: vec![Reply { author: String::new(), text: "still broken".into() }], ..Layer::new(8, 0, 49, 57) };
+        let mut fixed = Layer::new(9, 0, 1, 2);
+        fixed.set_state(State::Fixed);
+        let data = ProjectData::new(ViewMode::Single, 0.5, true, [None, None], vec![open, drawn, fixed]);
+        let folder = std::path::Path::new("D:/clips");
+        let (m, told) = handoff_message(crate::i18n::Lang::En.tr(), folder, 3, "axe", &data);
+        assert_eq!(told.iter().map(|t| t.0).collect::<Vec<_>>(), [7, 8]);
+        assert!(m.contains("“axe”") && m.contains("D:/clips; clip id: 3."), "{m}");
+        assert!(m.contains("New comments (2):"), "{m}");
+        assert!(m.contains("#7 [A, frames: 226–239] the hammer goes into the ground (+ a drawing)"), "{m}");
+        assert!(m.contains("#8 [A, frames: 49–57] Pose | the person: still broken (a drawing, see the frame) | 3D basis at 25%, 50% of the frame"), "{m}");
+        assert!(m.contains("Unreal axes (X forward, Y right, Z up). On the picture: X right 0.80, to the viewer 0.55"), "{m}");
+        assert!(!m.contains("#9") && m.contains("duo take 3") && m.contains("--item 3 --note"), "{m}");
+        assert!(!m.contains("{}"), "{m}");
+        // Every template has a place for each value, in both languages.
+        let (ru, _) = handoff_message(crate::i18n::Lang::Ru.tr(), folder, 3, "axe", &data);
+        assert!(!ru.contains("{}") && ru.contains("duo take 3") && ru.contains("кадры: 226–239"), "{ru}");
+
+        // Again: only what is new since; all of it when nothing is.
+        let mut data = data;
+        data.layers[0].sent = data.layers[0].says();
+        let (m, told) = handoff_message(crate::i18n::Lang::En.tr(), folder, 3, "axe", &data);
+        assert_eq!(told.len(), 1);
+        assert!(m.contains("New comments (1):") && m.contains("still open: #7") && !m.contains("#7 ["), "{m}");
+        data.layers[1].sent = data.layers[1].says();
+        let (m, told) = handoff_message(crate::i18n::Lang::En.tr(), folder, 3, "axe", &data);
+        assert!(told.len() == 2 && m.contains("Comments to fix (2):"), "{m}");
+        // Comments on an older version are said to be.
+        let video = |n: &str| crate::project::linked_slot(&folder.join(n), folder);
+        let mut data = ProjectData::new(ViewMode::Single, 0.5, true, [Some(video("axe_v1.mp4")), None], vec![Layer::new(7, 0, 1, 2)]);
+        data.add_version(video("axe_v2.mp4"), "");
+        data.add_version(video("axe_v3.mp4"), "");
+        let (m, _) = handoff_message(crate::i18n::Lang::En.tr(), folder, 3, "axe", &data);
+        assert!(m.contains("A = v2 (axe_v2.mp4), B = v3 (axe_v3.mp4)") && m.contains("#7 [on v1, there is a newer v3, frames: 1–2]"), "{m}");
     }
 }

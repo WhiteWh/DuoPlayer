@@ -21,6 +21,7 @@ fn log_time() -> f64 {
 mod api;
 mod app;
 mod audio;
+mod basis;
 mod beats;
 mod compare;
 mod decoder;
@@ -42,6 +43,7 @@ mod theme;
 mod update;
 mod workspace;
 mod widgets;
+mod zerus;
 
 use std::path::PathBuf;
 use std::sync::Arc;

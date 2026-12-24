@@ -31,7 +31,8 @@ use crate::export::{Input, Overlay};
 use crate::layers::{Layer, State, Tool};
 use crate::project::ProjectData;
 use crate::theme::SLOT_NAMES;
-use crate::workspace::Status;
+use crate::workspace::{Agent, Hand, Handoff, Status, Update};
+use crate::zerus;
 
 /// Port tried first, so that it stays the same between runs; any free one otherwise.
 pub const PREFERRED_PORT: u16 = 47651;
@@ -111,7 +112,13 @@ pub enum Command {
     OpenFolder(PathBuf),
     /// Show a clip of the review folder.
     SelectItem(u64, Sender<bool>),
-    SetStatus(u64, Status, Sender<bool>),
+    /// Change a clip: its status, who fixes it (`Some(None)`: the folder's agent), that an
+    /// agent (by name) is at work on it.
+    SetItem { id: u64, status: Option<Status>, agent: Option<Option<Agent>>, taken: Option<String>, reply: Sender<bool> },
+    /// Who fixes the clips of the folder that have no agent of their own.
+    FolderAgent(Option<Agent>, Sender<bool>),
+    /// An agent waiting for them was told that these clips are handed over.
+    Delivered(Vec<u64>),
     /// Add a clip of one or two videos to the review folder.
     AddItem { videos: Vec<PathBuf>, name: Option<String>, author: String, open: bool, reply: Sender<Result<u64, String>> },
     /// Set a comment's state and/or answer it.
@@ -150,6 +157,10 @@ pub struct SharedItem {
     pub name: String,
     pub status: Status,
     pub added_by: String,
+    /// Who fixes it: its own agent, or the folder's.
+    pub agent: Option<Agent>,
+    pub handoff: Option<Handoff>,
+    pub update: Option<Update>,
     /// Its project file, when it has one (its state is there).
     pub project: Option<PathBuf>,
     pub data: Option<ProjectData>,
@@ -160,7 +171,30 @@ pub struct SharedItem {
 pub struct SharedFolder {
     pub path: PathBuf,
     pub current: Option<u64>,
+    pub agent: Option<Agent>,
     pub items: Vec<SharedItem>,
+}
+
+/// Who fixes a clip, as given to the API: `{"name": ..., "session": "zerus://..."}`; null: nobody.
+fn parse_agent(v: &Value) -> Result<Option<Agent>, &'static str> {
+    if v.is_null() {
+        return Ok(None);
+    }
+    let text = |k: &str| v[k].as_str().map(str::trim).unwrap_or("").to_owned();
+    let session = text("session");
+    if !session.is_empty() && !zerus::is_session(&session) {
+        return Err("agent.session: a Zerus session reference, zerus://session?...&conversation=ID (hgs self --json prints yours)");
+    }
+    let name: String = text("name").chars().filter(|c| !c.is_control()).take(60).collect();
+    let name = if name.is_empty() { zerus::session_name(&session).unwrap_or_default() } else { name };
+    if name.is_empty() {
+        return Err("agent: {\"name\": who fixes the clip, \"session\": \"zerus://session?...\"}, or null");
+    }
+    Ok(Some(Agent { name, session }))
+}
+
+fn agent_json(a: &Agent) -> Value {
+    json!({ "name": a.name, "session": if a.session.is_empty() { Value::Null } else { a.session.clone().into() } })
 }
 
 /// What the app publishes for the API.
@@ -199,6 +233,7 @@ pub fn tool_name(t: Tool) -> &'static str {
         Tool::Ellipse => "ellipse",
         Tool::Text => "text",
         Tool::Eraser => "eraser",
+        Tool::Basis => "basis",
     }
 }
 
@@ -211,11 +246,27 @@ pub fn layer_json(l: &Layer, index: usize, info: Option<&VideoInfo>, layer_n: &s
         .iter()
         .map(|m| {
             let mut v = json!({
-                "type": tool_name(m.tool),
+                "type": if m.basis.is_some() { "basis" } else { tool_name(m.tool) },
                 "color": hex(m.color),
                 "points": m.points.iter().map(|p| [round(p[0]), round(p[1])]).collect::<Vec<_>>(),
             });
             let o = v.as_object_mut().unwrap();
+            if let Some(b) = &m.basis {
+                let tr = crate::i18n::Lang::En.tr();
+                let v3 = |v: [f32; 3]| v.map(round);
+                o.remove("color");
+                o.insert("points".into(), json!([b.at.map(round)]));
+                if info.is_some() {
+                    o.insert("points_px".into(), json!([[(b.at[0] * w).round(), (b.at[1] * h).round()]]));
+                }
+                o.insert("system".into(), b.system.name().into());
+                o.insert("handed".into(), if b.is_left() { "left" } else { "right" }.into());
+                o.insert("axis_meaning".into(), b.axis_names(tr.basis_axis_words).into());
+                o.insert("axes".into(), json!({ "x": v3(b.axes[0]), "y": v3(b.axes[1]), "z": v3(b.axes[2]), "space": "camera: [right, up, towards the viewer]" }));
+                o.insert("on_picture".into(), b.facing(tr.basis_words).into());
+                o.insert("box".into(), json!({ "min": v3(b.min), "max": v3(b.max), "unit": "video heights along X, Y, Z from the point" }));
+                return v;
+            }
             if info.is_some() {
                 o.insert("points_px".into(), m.points.iter().map(|p| [(p[0] * w).round(), (p[1] * h).round()]).collect::<Vec<_>>().into());
             }
@@ -247,6 +298,10 @@ pub fn layer_json(l: &Layer, index: usize, info: Option<&VideoInfo>, layer_n: &s
     }
     if !replies.is_empty() {
         v["replies"] = replies.into();
+    }
+    if l.state.is_open() {
+        // Whether the person has sent it for fixes, as it is now.
+        v["handed_over"] = (!l.is_news()).into();
     }
     if !l.beat.is_empty() {
         v["beat"] = l.beat.clone().into();
@@ -853,14 +908,43 @@ impl Server {
                 if open {
                     self.send(Command::SelectItem(id, tx));
                 } else {
-                    let Some(status) = body["status"].as_str().and_then(Status::parse) else {
-                        return Response::error(400, "give {\"status\": \"new\" | \"seen\" | \"done\"}, or POST /v1/items/ID/open");
+                    let status = match &body["status"] {
+                        Value::Null => None,
+                        v => match v.as_str().and_then(Status::parse) {
+                            Some(s) => Some(s),
+                            None => return Response::error(400, "status: new, seen or done"),
+                        },
                     };
-                    self.send(Command::SetStatus(id, status, tx));
+                    let agent = match body.get("agent").map(parse_agent) {
+                        Some(Err(e)) => return Response::error(400, e),
+                        a => a.map(Result::unwrap),
+                    };
+                    let taken = (body["taken"] == true).then(|| body["author"].as_str().unwrap_or("").trim().chars().take(60).collect::<String>());
+                    if status.is_none() && agent.is_none() && taken.is_none() {
+                        return Response::error(
+                            400,
+                            "give {\"status\": \"new\" | \"seen\" | \"done\"}, {\"agent\": {\"name\", \"session\"} | null} or {\"taken\": true, \"author\": NAME}; or POST /v1/items/ID/open",
+                        );
+                    }
+                    self.send(Command::SetItem { id, status, agent, taken, reply: tx });
                 }
                 match rx.recv_timeout(Duration::from_secs(5)) {
                     Ok(true) => Response::json(200, &json!({ "ok": true })),
                     Ok(false) => Response::error(404, "no such item (is a review folder open?)"),
+                    Err(_) => Response::error(503, "the app did not answer"),
+                }
+            }
+            ("POST", "/v1/folder") => {
+                let agent = match body.get("agent").map(parse_agent) {
+                    Some(Ok(a)) => a,
+                    Some(Err(e)) => return Response::error(400, e),
+                    None => return Response::error(400, "give {\"agent\": {\"name\", \"session\"} | null}: who fixes the clips of the folder"),
+                };
+                let (tx, rx) = channel();
+                self.send(Command::FolderAgent(agent, tx));
+                match rx.recv_timeout(Duration::from_secs(5)) {
+                    Ok(true) => Response::json(200, &json!({ "ok": true })),
+                    Ok(false) => Response::error(409, "no review folder is open"),
                     Err(_) => Response::error(503, "the app did not answer"),
                 }
             }
@@ -1009,7 +1093,8 @@ impl Server {
     }
 
     /// Waits until the comments change (`since`: a revision) or the user sends them
-    /// (`handoff`: the last handoff seen), at most `timeout` seconds.
+    /// (`handoff`: the last handoff seen), at most `timeout` seconds. Clips handed over while
+    /// nobody waited are answered at once: `items` lists what was handed over and not taken yet.
     fn wait(&self, req: &Request) -> Response {
         let num = |k: &str| req.query.get(k).and_then(|v| v.parse::<f64>().ok());
         let timeout = Duration::from_secs_f64(num("timeout").unwrap_or(60.0).clamp(0.0, MAX_WAIT));
@@ -1021,13 +1106,31 @@ impl Server {
         let since = since.unwrap_or(if handoff.is_some() { u64::MAX } else { s.revision });
         loop {
             let changed = s.revision > since;
-            let sent = handoff.is_some_and(|h| s.handoff > h);
+            // Not reached yet: no session to send it to, or the message did not get there.
+            let missed = |i: &SharedItem| {
+                let to_session = i.agent.as_ref().is_some_and(|a| !a.session.is_empty());
+                i.handoff.as_ref().is_some_and(|h| h.state == Hand::Sent && (!to_session || !h.error.is_empty()))
+            };
+            let sent = handoff.is_some_and(|h| s.handoff > h || s.folder.as_ref().is_some_and(|f| f.items.iter().any(missed)));
             if changed || sent || start.elapsed() >= timeout {
                 s.last_request = Some(Instant::now());
-                return Response::json(
-                    200,
-                    &json!({ "revision": s.revision, "handoff": s.handoff, "changed": changed, "sent": sent, "timeout": !(changed || sent) }),
-                );
+                let mut v = json!({ "revision": s.revision, "handoff": s.handoff, "changed": changed, "sent": sent, "timeout": !(changed || sent) });
+                if let Some(f) = s.folder.as_mut().filter(|_| sent) {
+                    let handed = |i: &&SharedItem| i.handoff.as_ref().is_some_and(|h| h.state != Hand::Taken);
+                    let one = |i: &SharedItem| json!({ "id": i.id, "name": i.name, "agent": i.agent.as_ref().map(|a| a.name.clone()) });
+                    v["items"] = f.items.iter().filter(handed).map(one).collect::<Vec<_>>().into();
+                    let mut told = Vec::new();
+                    for i in f.items.iter_mut().filter(|i| missed(i)) {
+                        if let Some(h) = &mut i.handoff {
+                            h.state = Hand::Delivered;
+                        }
+                        told.push(i.id);
+                    }
+                    if !told.is_empty() {
+                        self.send(Command::Delivered(told));
+                    }
+                }
+                return Response::json(200, &v);
             }
             let left = timeout.saturating_sub(start.elapsed()).min(Duration::from_secs(5));
             s = cv.wait_timeout(s, left).unwrap_or_else(|e| e.into_inner()).0;
@@ -1075,6 +1178,14 @@ impl Server {
             "current": current,
             "added_by": if it.added_by.is_empty() { Value::Null } else { it.added_by.clone().into() },
             "project": it.project.as_ref().map(|p| p.display().to_string()),
+            "agent": it.agent.as_ref().map(agent_json),
+            "handed_over": it.handoff.as_ref().map(|h| json!({
+                "at": h.at,
+                "state": h.state.name(),
+                "by": if h.by.is_empty() { Value::Null } else { h.by.clone().into() },
+                "error": if h.error.is_empty() { Value::Null } else { h.error.clone().into() },
+            })),
+            "updated": it.update,
         })
     }
 
@@ -1196,7 +1307,7 @@ impl Server {
         let done = f.items.iter().filter(|i| i.status == Status::Done).count();
         Response::json(
             200,
-            &json!({ "folder": f.path.display().to_string(), "current": f.current, "total": f.items.len(), "done": done, "revision": revision, "handoff": handoff, "items": items }),
+            &json!({ "folder": f.path.display().to_string(), "current": f.current, "total": f.items.len(), "done": done, "revision": revision, "handoff": handoff, "agent": f.agent.as_ref().map(agent_json), "items": items }),
         )
     }
 
@@ -1356,7 +1467,7 @@ pub fn mf_thread<R>(f: impl FnOnce() -> R) -> R {
 }
 
 fn endpoints() -> Value {
-    json!({
+    let mut v = json!({
         "app": "DuoPlayer",
         "version": crate::update::VERSION,
         "auth": "header Authorization: Bearer <token from %APPDATA%\\DuoPlayer\\api.json>",
@@ -1364,7 +1475,7 @@ fn endpoints() -> Value {
         "endpoints": {
             "GET /v1/status": "app state and the open videos",
             "GET /v1/comments": "status plus every comment: video, frame range, shapes, text",
-            "GET /v1/wait?since=REV&handoff=N&timeout=S": "waits until the comments change past revision REV, or the user presses Send to agent (handoff above N)",
+            "GET /v1/wait?since=REV&handoff=N&timeout=S": "waits until the comments change past revision REV, or the user sends comments to an agent (handoff above N, or handed over while nobody waited); items: the clips handed over",
             "GET /v1/shot?comment=ID[&at=end][&layers=only|all|none][&height=H]": "PNG of the frame a comment starts (or ends) on, with it drawn",
             "GET /v1/shot?video=A&frame=N[&layers=all|none][&height=H]": "PNG of any frame",
             "GET /v1/shot?beat=ID[&video=A|B][&at=end][&height=H]": "PNG of a beat's first (last) frame on A and B side by side, or on one of them; B where it should be when it is not found there",
@@ -1390,13 +1501,17 @@ fn endpoints() -> Value {
             "GET /v1/items": "the review folder's clips: id, name, status (new, seen, done), comment count, videos",
             "POST /v1/items": "{videos: [a, b], name, author, open}: add a clip of one or two videos (A, B) to the review folder",
             "POST /v1/items/ID/open": "show that clip",
-            "POST /v1/items/ID": "{status: new|seen|done}",
+            "POST /v1/items/ID": "{status: new|seen|done, agent: {name, session} | null, taken: true, author}: the clip's status; who fixes it (null: the folder's agent); that you are at work on it",
             "GET /v1/comments?item=ID|all": "the comments of one clip of the review folder, or of all of them",
             "GET /v1/shot?item=ID&...": "a frame of a clip that is not on screen (with comment=, video=, frame= as above)",
             "item": "POST /v1/comments and DELETE /v1/comments/ID also take an item (a clip not on screen)",
             "beat": "POST /v1/comments takes beat: ID, the beat it is about; without frames it goes on the beat's frames on that video (on B where it should be, when it is not found there)",
-            "status": "each comment has a status: open (to fix), fixed (by you; the person checks it), accepted (checked); and replies",
+            "status": "each comment has a status: open (to fix; handed_over: false when it is new since the person last sent the clip for fixes), fixed (by you; the person checks it), accepted (checked); and replies",
             "versions": "files named NAME_v2, NAME_v3... in a review folder are versions of NAME; comments carry the version they were made on"
         }
-    })
+    });
+    // Apart from the rest: one json! takes only so many entries.
+    v["endpoints"]["POST /v1/folder"] = "{agent: {name, session} | null}: who fixes the folder's clips. The person's comments are sent to that Zerus session (zerus://session?...) when they press Send for fixes; without a session, wait for them (GET /v1/wait?handoff=N)".into();
+    v["endpoints"]["handed_over, updated"] = "in GET /v1/items: the person sent the clip for fixes (state: sent, delivered, unconfirmed, taken) until it is updated; what agents changed since the person last opened it".into();
+    v
 }

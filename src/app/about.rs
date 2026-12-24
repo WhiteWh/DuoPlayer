@@ -273,7 +273,8 @@ impl App {
 a file named like an earlier one plus `_v2`, `_v3`... (walk.mp4 -> walk_v2.mp4) becomes that clip's next version, no \
 `duo version` needed. Add pairs to compare with `duo add before.mp4 after.mp4 --name \"...\"`. `duo items --text` lists \
 the clips and which ones I marked done; `duo comments --all --text` and `duo shots --all --out <folder>` cover every clip \
-at once, `--item ID` one clip.\n",
+at once, `--item ID` one clip. `duo assign --folder --to \"<your name>\"` puts your name on the button I send clips to \
+fixes with; `duo take ID` shows me that you are at work on a clip.\n",
                 w.folder.display()
             ),
             None => String::new(),
@@ -287,12 +288,18 @@ shows it on A and B side by side; `duo beat <id> --time M:SS-M:SS --state ok|los
 you found (`--not-found` when it is not on B); `duo beats --report md --out <folder>/REPORT.md` writes the report.\n"
                 .to_owned()
         };
+        let zerus = if self.library.ws.is_some() {
+            " If you run in a Zerus session, `duo assign --folder --to \"<your name>\" --session self` instead: the clips I \
+send for fixes then come to you as messages."
+        } else {
+            ""
+        };
         format!(
             "DuoPlayer is open on my computer with the animation I'm reviewing and my comments on it \
 (drawings and text notes, each tied to a range of frames of video A or B).\n\
 Use its command line tool to work with it: \"{duo}\" (run `\"{duo}\" help` for everything it can do).\n\
 \n\
-- `duo wait --sent` waits until I press \"Send to agent\" in DuoPlayer, then you can read the comments.\n\
+- `duo wait --sent` waits until I press \"Send to agent\" in DuoPlayer, then you can read the comments.{zerus}\n\
 - `duo comments --open` prints the videos and the comments still to fix as JSON: frame ranges, text, shapes \
 (coordinates are 0..1 of the frame), status, replies.\n\
 - `duo shots --open --out <folder>` saves comments.json and a PNG of each commented frame with the comment drawn on it. Look at them.\n\

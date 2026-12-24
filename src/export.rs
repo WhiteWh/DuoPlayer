@@ -847,13 +847,14 @@ mod tests {
             to: 80,
             visible: true,
             marks: vec![
-                Mark { tool: Tool::Rect, points: vec![[0.5, 0.5], [0.9, 0.9]], color: [255, 0, 0, 255], width: 0.02, text: String::new() },
-                Mark { tool: Tool::Text, points: vec![[0.05, 0.05]], color: [255, 255, 0, 255], width: 0.05, text: "Comment\nline 2".into() },
+                Mark { tool: Tool::Rect, points: vec![[0.5, 0.5], [0.9, 0.9]], color: [255, 0, 0, 255], width: 0.02, text: String::new(), basis: None },
+                Mark { tool: Tool::Text, points: vec![[0.05, 0.05]], color: [255, 255, 0, 255], width: 0.05, text: "Comment\nline 2".into(), basis: None },
             ],
             author: String::new(),
             state: Default::default(),
             replies: Vec::new(),
             beat: String::new(),
+            sent: 0,
         }];
         let fps = fps_fraction(ia.info.fps);
         let out = dir.join("duo-export-a.mp4");

@@ -2,6 +2,7 @@
 
 mod about;
 mod agent;
+mod basis_ui;
 mod beats_ui;
 mod chrome;
 mod draw;
@@ -668,6 +669,8 @@ impl App {
         let (mut step_item, mut done_next, mut panel) = (0, false, false);
         let folder = self.library.ws.is_some();
         let beats = !self.beats.list.is_empty();
+        let basis = self.layers.open && self.layers.tool == crate::layers::Tool::Basis;
+        let mut delete = false;
         ctx.input_mut(|i| {
             // Combinations with Ctrl first: plain keys also match them.
             if i.consume_key(cmd_shift, Key::O) {
@@ -764,6 +767,9 @@ impl App {
             if i.consume_key(none, Key::D) {
                 draw = true;
             }
+            if basis && i.consume_key(none, Key::Delete) {
+                delete = true;
+            }
             if i.consume_key(none, Key::B) {
                 panel = true;
             }
@@ -803,6 +809,7 @@ impl App {
             for (key, t) in [
                 (Key::P, crate::layers::Tool::Pen),
                 (Key::A, crate::layers::Tool::Arrow),
+                (Key::R, crate::layers::Tool::Basis),
                 (Key::T, crate::layers::Tool::Text),
                 (Key::E, crate::layers::Tool::Eraser),
             ] {
@@ -816,6 +823,9 @@ impl App {
         }
         if draw {
             self.layers.open = !self.layers.open;
+        }
+        if delete {
+            self.delete_basis();
         }
         if let Some(t) = tool {
             self.layers.open = true;

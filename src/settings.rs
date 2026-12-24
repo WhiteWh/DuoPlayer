@@ -34,6 +34,8 @@ pub struct Settings {
     pub seq_fps: f64,
     /// Sound off.
     pub muted: bool,
+    /// Whose axes a 3D basis has.
+    pub basis_system: crate::basis::System,
     /// Loudness, 0..1 (none: full).
     pub volume: Option<f32>,
 }

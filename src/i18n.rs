@@ -77,8 +77,8 @@ strings! {
     settings: "Settings", "Настройки";
     language: "Language", "Язык";
     help: "Keyboard shortcuts", "Горячие клавиши";
-    shortcuts: "Space\tplay / pause\n← / →\tprevious / next frame\nShift + ← / →\t±1 second\nHome / End\tstart / end\n1 / 2 / 3\tside by side / overlay / single\nW / X\twipe / difference\n↑ / ↓\topacity, wipe, gain\nO\tonion skin\nWheel / middle drag\tzoom / move the picture\nZ or 0\tfit the picture\nH / G\tmirror / shades of grey\nM\tsound on / off\n[ / ]\tprevious / next pair of versions\nShift + , / .\tprevious / next beat\nShift + S\tsync by beats\nC\tcompare beat by beat\nS\tswap A and B\nL\tloop\nD\tdrawing on / off\nP / A / T / E\tpen / arrow / text / eraser\nCtrl + Z / Y\tundo / redo drawing\nCtrl + N / O / S\tnew / open / save project\nCtrl + Shift + O\topen a review folder\nB\tprojects panel\nPgUp / PgDn\tprevious / next clip\nCtrl + Enter\tdone, next clip\nCtrl + E\texport video",
-        "Пробел\tпуск / пауза\n← / →\tкадр назад / вперёд\nShift + ← / →\t±1 секунда\nHome / End\tв начало / в конец\n1 / 2 / 3\tрядом / наложение / одно\nW / X\tшторка / разница\n↑ / ↓\tпрозрачность, шторка, усиление\nO\tкалька\nКолесо / средняя кнопка\tзум / сдвиг картинки\nZ или 0\tвписать картинку\nH / G\tотражение / оттенки серого\nM\tзвук вкл. / выкл.\n[ / ]\tпредыдущая / следующая пара версий\nShift + , / .\tпредыдущий / следующий бит\nShift + S\tсинхронизация по битам\nC\tсравнение по битам\nS\tпоменять A и B\nL\tповтор\nD\tрисование вкл. / выкл.\nP / A / T / E\tперо / стрелка / текст / ластик\nCtrl + Z / Y\tотменить / повторить рисование\nCtrl + N / O / S\tновый / открыть / сохранить проект\nCtrl + Shift + O\tоткрыть папку на просмотр\nB\tпанель проектов\nPgUp / PgDn\tпредыдущий / следующий ролик\nCtrl + Enter\tготово, следующий ролик\nCtrl + E\tэкспорт видео";
+    shortcuts: "Space\tplay / pause\n← / →\tprevious / next frame\nShift + ← / →\t±1 second\nHome / End\tstart / end\n1 / 2 / 3\tside by side / overlay / single\nW / X\twipe / difference\n↑ / ↓\topacity, wipe, gain\nO\tonion skin\nWheel / middle drag\tzoom / move the picture\nZ or 0\tfit the picture\nH / G\tmirror / shades of grey\nM\tsound on / off\n[ / ]\tprevious / next pair of versions\nShift + , / .\tprevious / next beat\nShift + S\tsync by beats\nC\tcompare beat by beat\nS\tswap A and B\nL\tloop\nD\tdrawing on / off\nP / A / R / T / E\tpen / arrow / 3D basis / text / eraser\nCtrl + Z / Y\tundo / redo drawing\nCtrl + N / O / S\tnew / open / save project\nCtrl + Shift + O\topen a review folder\nB\tprojects panel\nPgUp / PgDn\tprevious / next clip\nCtrl + Enter\tdone, next clip\nCtrl + E\texport video",
+        "Пробел\tпуск / пауза\n← / →\tкадр назад / вперёд\nShift + ← / →\t±1 секунда\nHome / End\tв начало / в конец\n1 / 2 / 3\tрядом / наложение / одно\nW / X\tшторка / разница\n↑ / ↓\tпрозрачность, шторка, усиление\nO\tкалька\nКолесо / средняя кнопка\tзум / сдвиг картинки\nZ или 0\tвписать картинку\nH / G\tотражение / оттенки серого\nM\tзвук вкл. / выкл.\n[ / ]\tпредыдущая / следующая пара версий\nShift + , / .\tпредыдущий / следующий бит\nShift + S\tсинхронизация по битам\nC\tсравнение по битам\nS\tпоменять A и B\nL\tповтор\nD\tрисование вкл. / выкл.\nP / A / R / T / E\tперо / стрелка / 3D-базис / текст / ластик\nCtrl + Z / Y\tотменить / повторить рисование\nCtrl + N / O / S\tновый / открыть / сохранить проект\nCtrl + Shift + O\tоткрыть папку на просмотр\nB\tпанель проектов\nPgUp / PgDn\tпредыдущий / следующий ролик\nCtrl + Enter\tготово, следующий ролик\nCtrl + E\tэкспорт видео";
     drop_help: "Drop video files into the window: one goes to a free slot, two fill A and B. A frame of a numbered image sequence (PNG, JPG, EXR) brings the whole sequence. Drop a .duo file to open a project, a folder to review its clips.",
         "Видео можно перетащить в окно: один файл — в свободный слот, два — сразу в A и B. Кадр нумерованной секвенции (PNG, JPG, EXR) откроет всю секвенцию. Файл .duo откроет проект, папка — её ролики на просмотр.";
     minimize: "Minimize", "Свернуть";
@@ -115,6 +115,45 @@ strings! {
     n_comments: "{} comments", "комментариев: {}";
     one_comment: "1 comment", "1 комментарий";
     added_by: "from {}", "от {}";
+    updated_n: "updated: {}", "обновлено: {}";
+    updated_by_agent: "Updated by agent", "Обновлено агентом";
+    updated: "Updated", "Обновлено";
+    update_again: "rendered again", "перерендерено";
+    update_fixed: "fixed: {}", "исправлено: {}";
+    update_replies: "replies: {}", "ответов: {}";
+    update_comments: "comments: {}", "комментариев: {}";
+    just_now: "just now", "только что";
+    minutes_ago: "{} min ago", "{} мин назад";
+    hours_ago: "{} h ago", "{} ч назад";
+    days_ago: "{} d ago", "{} дн назад";
+    hand_off: "Send for fixes: {}", "Отдать на правки: {}";
+    hand_off_again: "Send again: {}", "Отдать ещё раз: {}";
+    hand_off_tip: "Send this clip and its open comments to {}. It answers with a new version, and the clip is marked “Updated by agent”.", "Отдать этот ролик с открытыми комментариями: {}. В ответ придёт новая версия, и на ролике появится «Обновлено агентом».";
+    hand_off_session: "session {}", "сессия {}";
+    handed: "Sent for fixes: {}", "Отдано на правки: {}";
+    handed_taken: "Being fixed: {}", "Правит: {}";
+    handed_failed: "Not delivered: {}", "Не доставлено: {}";
+    handed_failed_tip: "The message did not reach the session: {}. The clip stays handed over: the agent can still fetch it (duo wait --sent), or send it again.", "Сообщение не дошло до сессии: {}. Ролик остаётся отданным: агент может забрать его сам (duo wait --sent), или отдайте ещё раз.";
+    handed_unsure: "Delivery not confirmed: {}", "Доставка не подтверждена: {}";
+    handed_unsure_tip: "The message may have reached the session: {}. Ask there before sending it again.", "Сообщение могло дойти до сессии: {}. Спросите там, прежде чем отдавать ещё раз.";
+    hand_off_cancel: "No longer sent for fixes", "Снять отметку «отдано»";
+    fixes_clip: "Fixed by {}", "Правит {}";
+    msg_head: "[DuoPlayer] The clip “{}” is handed to you for fixes. Review folder: {}; clip id: {}{}.", "[DuoPlayer] Ролик «{}» отдан тебе на правки. Папка: {}; id ролика: {}{}.";
+    msg_version: "; newest version: {}", "; последняя версия: {}";
+    msg_comments: "Comments to fix ({}):", "Комментарии к исправлению ({}):";
+    msg_new_comments: "New comments ({}):", "Новые комментарии ({}):";
+    msg_known: "Handed over before and still open: {}", "Отданы раньше и ещё открыты: {}";
+    msg_shown: "On screen: {}", "На экране: {}";
+    msg_old: "on {}, there is a newer {}", "на {}, есть новее: {}";
+    msg_no_comments: "It has no open comments.", "Открытых комментариев нет.";
+    msg_comment: "#{} [{}, frames: {}] {}", "#{} [{}, кадры: {}] {}";
+    msg_drawing: "(a drawing, see the frame)", "(рисунок, смотри кадр)";
+    msg_and_drawing: "(+ a drawing)", "(+ рисунок)";
+    msg_basis: "3D basis at {}%, {}% of the frame, how it should be turned there; {} axes ({}). On the picture: {}",
+        "3D-базис в точке {}%, {}% кадра: как там должно быть повёрнуто; оси {} ({}). На картинке: {}";
+    msg_more: "...and {} more: duo comments --open --item {}", "...и ещё {}: duo comments --open --item {}";
+    you_user: "the person", "пользователь";
+    msg_steps: "1. duo take {} — shows that you are on it.\n2. duo shots --item {} --open --ends --out DIR — the frames with the drawings.\n3. Put the new render next to the old one as the next version (NAME_v2, NAME_v3...), or: duo version FILE --item {}\n4. duo fixed COMMENT_ID --item {} --note \"what changed\" — for each comment.", "1. duo take {} — покажет, что ролик в работе.\n2. duo shots --item {} --open --ends --out DIR — кадры с рисунками.\n3. Новый рендер положи рядом со старым следующей версией (NAME_v2, NAME_v3...) или: duo version FILE --item {}\n4. duo fixed ID_КОММЕНТАРИЯ --item {} --note \"что изменено\" — на каждый комментарий.";
     status_new: "Not opened yet", "Ещё не открывался";
     status_seen: "Opened", "Открывался";
     status_done: "Reviewed", "Просмотрен";
@@ -234,6 +273,23 @@ strings! {
     tool_eraser: "Eraser (E)", "Ластик (E)";
     tool_text: "Text comment (T): click to type, drag to move; Enter finishes, Shift+Enter for a new line",
         "Текстовый комментарий (T): щёлкните и пишите, тяните — двигать; Enter — готово, Shift+Enter — новая строка";
+    tool_basis: "3D basis with a box (R): click to place; drag a ring to turn around its axis (Shift: by 15°), a tip to aim the axis, a square to stretch the box (Shift: both sides), the box itself to move, outside to turn freely; Delete removes it",
+        "3D-базис с коробкой (R): щёлкните, чтобы поставить; тяните кольцо — поворот вокруг оси (Shift — по 15°), стрелку — направить ось, квадратик — размер коробки (Shift — с двух сторон), саму коробку — сдвинуть, мимо — вращать свободно; Delete — удалить";
+    basis_unreal: "Unreal: X forward, Y right, Z up; left-handed. An actor looks along +X, a character's mesh usually along +Y",
+        "Unreal: X вперёд, Y вправо, Z вверх; левая система. Актёр смотрит по +X, меш персонажа обычно по +Y";
+    basis_unity: "Unity: X right, Y up, Z forward; left-handed. A character looks along +Z. The same in Cinema 4D",
+        "Unity: X вправо, Y вверх, Z вперёд; левая система. Персонаж смотрит по +Z. Так же в Cinema 4D";
+    basis_blender: "Blender: X right, Y forward (into the front view), Z up; right-handed. A character usually looks along -Y. The same in 3ds Max",
+        "Blender: X вправо, Y вперёд (вглубь вида спереди), Z вверх; правая система. Персонаж обычно смотрит по −Y. Так же в 3ds Max";
+    basis_maya: "Maya: X right, Y up, Z back (out of the front view); right-handed. A character usually looks along +Z. The same in MotionBuilder, Houdini and Godot",
+        "Maya: X вправо, Y вверх, Z назад (из вида спереди на вас); правая система. Персонаж обычно смотрит по +Z. Так же в MotionBuilder, Houdini и Godot";
+    basis_axis_words: "right\tleft\tup\tdown\tforward\tback", "вправо\tвлево\tвверх\tвниз\tвперёд\tназад";
+    basis_left: "left-handed", "левая";
+    basis_right: "right-handed", "правая";
+    basis_reset_turn: "Turn it back as a new one", "Вернуть исходный поворот";
+    basis_reset: "Reset", "Сброс";
+    basis_reset_tip: "The turn, the box and the line width as of a new one; it stays where it is", "Вернуть исходные поворот, размер коробки и толщину; место не меняется";
+    basis_words: "right\tleft\tup\tdown\tto the viewer\taway", "вправо\tвлево\tвверх\tвниз\tна зрителя\tот зрителя";
     color: "Color", "Цвет";
     custom_color: "Any color", "Любой цвет";
     thickness: "Size", "Толщина";

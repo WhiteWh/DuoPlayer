@@ -4,8 +4,9 @@
 use eframe::egui::{self, Color32, CornerRadius, CursorIcon, Frame, Id, Margin, Painter, Pos2, Rect, Sense, Shape, Stroke, Ui, pos2, vec2};
 
 use super::App;
+use crate::basis::System;
 use crate::i18n::fill;
-use crate::layers::{Layer, Mark, State, TEXT_BG_ALPHA, TEXT_PAD, TEXT_RADIUS, Tool};
+use crate::layers::{Layer, Mark, Part, State, TEXT_BG_ALPHA, TEXT_PAD, TEXT_RADIUS, Tool};
 use crate::project::ViewMode;
 use crate::theme::*;
 use crate::widgets::{self, Icon};
@@ -20,11 +21,11 @@ const PALETTE: [[u8; 4]; 7] = [
     [0x10, 0x10, 0x10, 0xFF],
 ];
 /// Line widths, in pixels of a 1080-pixel-tall video.
-const SIZES: [f32; 5] = [4.0, 7.0, 12.0, 20.0, 32.0];
+pub(super) const SIZES: [f32; 5] = [4.0, 7.0, 12.0, 20.0, 32.0];
+/// The one picked at first.
+pub(super) const DEFAULT_SIZE: usize = 2;
 /// Font sizes of text comments, in pixels of a 1080-pixel-tall video.
 const TEXT_SIZES: [f32; 5] = [24.0, 32.0, 44.0, 60.0, 84.0];
-/// A new layer lasts this long, in seconds of its video.
-const NEW_LAYER_SECONDS: f64 = 2.0;
 const UNDO_DEPTH: usize = 100;
 
 pub struct LayersState {
@@ -69,6 +70,12 @@ pub struct LayersState {
     text_drag: Option<(u64, usize, [f32; 2])>,
     /// The text comment last placed or edited: the colour and size picked apply to it.
     text_sel: Option<(u64, usize)>,
+    /// The 3D basis being worked on (layer, index), what of it is dragged or under the pointer,
+    /// and the last one: the next is placed the same way.
+    pub(super) basis_sel: Option<(u64, usize)>,
+    pub(super) basis_drag: Option<super::basis_ui::BasisDrag>,
+    pub(super) basis_hover: Option<super::basis_ui::Handle>,
+    pub(super) basis_last: Option<crate::basis::Basis>,
 }
 
 struct TextEditing {
@@ -122,7 +129,7 @@ impl Default for LayersState {
             active: None,
             tool: Tool::Pen,
             color: PALETTE[0],
-            size: 2,
+            size: DEFAULT_SIZE,
             stroke: None,
             undo: Vec::new(),
             redo: Vec::new(),
@@ -135,6 +142,10 @@ impl Default for LayersState {
             text_edit: None,
             text_drag: None,
             text_sel: None,
+            basis_sel: None,
+            basis_drag: None,
+            basis_hover: None,
+            basis_last: None,
         }
     }
 }
@@ -146,7 +157,7 @@ pub struct Stroke_ {
     mark: Mark,
 }
 
-enum Target {
+pub(super) enum Target {
     Layer(u64),
     New { from: i64, to: i64 },
 }
@@ -164,6 +175,7 @@ impl LayersState {
             tool: self.tool,
             color: self.color,
             size: self.size,
+            basis_last: self.basis_last,
             ..Self::default()
         }
     }
@@ -193,6 +205,8 @@ impl LayersState {
         self.text_edit = None;
         self.text_drag = None;
         self.text_sel = None;
+        self.basis_sel = None;
+        self.basis_drag = None;
     }
 }
 
@@ -237,13 +251,27 @@ fn paint_text(p: &Painter, rect: Rect, mark: &Mark, selected: bool, flip: bool) 
 }
 
 fn paint_mark(p: &Painter, rect: Rect, mark: &Mark, flip: bool) {
-    let color = color32(mark.color);
-    let w = mark.width_px(rect.height());
-    for path in mark.paths([rect.width(), rect.height()]) {
-        let x = |q: f32| if flip { rect.right() - q } else { rect.left() + q };
+    for part in mark.parts([rect.width(), rect.height()]) {
+        paint_part(p, rect, &part, flip);
+    }
+}
+
+fn paint_part(p: &Painter, rect: Rect, part: &Part, flip: bool) {
+    let color = color32(part.color);
+    let w = part.width;
+    for path in &part.paths {
+        let x = |q: f32| match part.letter {
+            // Where it is in the mirror, readable.
+            Some(mid) if flip => rect.right() - mid + (q - mid),
+            _ if flip => rect.right() - q,
+            _ => rect.left() + q,
+        };
         let pts: Vec<Pos2> = path.points.iter().map(|q| pos2(x(q[0]), rect.top() + q[1])).collect();
         match pts.len() {
             0 => {}
+            _ if part.fill => {
+                p.add(Shape::convex_polygon(pts, color, Stroke::NONE));
+            }
             1 => {
                 p.circle_filled(pts[0], w / 2.0, color);
             }
@@ -304,10 +332,11 @@ impl App {
         if let Some(s) = self.layers.stroke.as_ref().filter(|s| s.slot == idx) {
             paint_mark(&p, rect, &s.mark, flip);
         }
+        self.paint_basis_handles(&p, rect, idx);
     }
 
     /// The video drawn on at `p` (a point on screen).
-    fn slot_at(&self, p: Pos2, rects: [Option<Rect>; 2]) -> Option<usize> {
+    pub(super) fn slot_at(&self, p: Pos2, rects: [Option<Rect>; 2]) -> Option<usize> {
         let clips = self.layers.video_clips;
         let inside = |i: usize| rects[i].is_some_and(|r| r.contains(p)) && clips[i].is_none_or(|c| c.contains(p)) && self.slots[i].ready();
         if self.mode == ViewMode::Overlay {
@@ -323,7 +352,7 @@ impl App {
     }
 
     /// The layer a new mark on video `slot` at `frame` goes to.
-    fn target_layer(&self, slot: usize, frame: i64) -> Target {
+    pub(super) fn target_layer(&self, slot: usize, frame: i64) -> Target {
         let l = &self.layers;
         if let Some(layer) = l.active.and_then(|id| l.get(id)).filter(|x| x.slot == slot && x.shown_at(frame)) {
             return Target::Layer(layer.id);
@@ -331,13 +360,12 @@ impl App {
         if let Some(layer) = l.list.iter().rev().find(|x| x.slot == slot && x.shown_at(frame)) {
             return Target::Layer(layer.id);
         }
-        let info = self.slots[slot].info().unwrap();
-        let len = (NEW_LAYER_SECONDS / info.frame_dur()).round().max(1.0) as i64;
-        Target::New { from: frame, to: (frame + len - 1).min(info.last_frame()).max(frame) }
+        // On that frame alone: stretched when the remark is about more.
+        Target::New { from: frame, to: frame }
     }
 
     /// A point on screen as a point of video `slot`'s picture, when the view is mirrored.
-    fn unflip(&self, rects: [Option<Rect>; 2], slot: usize, p: Pos2) -> Pos2 {
+    pub(super) fn unflip(&self, rects: [Option<Rect>; 2], slot: usize, p: Pos2) -> Pos2 {
         match rects[slot] {
             Some(r) if self.view.look.flip => mirror(r, p),
             _ => p,
@@ -356,6 +384,10 @@ impl App {
         let tool = self.layers.tool;
         if tool == Tool::Text {
             self.text_input(ui, &resp, rects);
+            return;
+        }
+        if tool == Tool::Basis {
+            self.basis_input(ui, &resp, rects);
             return;
         }
         if let Some(h) = resp.hover_pos() {
@@ -378,7 +410,7 @@ impl App {
                 } else {
                     let target = self.target_layer(slot, frame);
                     let width = SIZES[self.layers.size] / 1080.0;
-                    let mark = Mark { tool, points: vec![norm(r, o)], color: self.layers.color, width, text: String::new() };
+                    let mark = Mark { tool, points: vec![norm(r, o)], color: self.layers.color, width, text: String::new(), basis: None };
                     self.layers.stroke = Some(Stroke_ { slot, target, mark });
                 }
             }
@@ -435,7 +467,7 @@ impl App {
     }
 
     /// The layer a mark goes to, created if it is a new one.
-    fn resolve_target(&mut self, slot: usize, target: Target) -> Option<u64> {
+    pub(super) fn resolve_target(&mut self, slot: usize, target: Target) -> Option<u64> {
         match target {
             Target::Layer(id) => self.layers.get(id).map(|l| l.id),
             Target::New { from, to } => {
@@ -542,7 +574,7 @@ impl App {
     }
 
     /// Ends typing: keeps the comment, or removes it when it was emptied.
-    fn commit_text(&mut self) {
+    pub(super) fn commit_text(&mut self) {
         let Some(e) = self.layers.text_edit.take() else { return };
         let text = e.text.trim_end().to_owned();
         let empty = text.trim().is_empty();
@@ -567,7 +599,7 @@ impl App {
                 self.layers.checkpoint();
                 let Some(id) = self.resolve_target(e.slot, e.target) else { return };
                 let Some(l) = self.layers.list.iter_mut().find(|l| l.id == id) else { return };
-                l.marks.push(Mark { tool: Tool::Text, points: vec![e.pos], color: e.color, width: e.width, text });
+                l.marks.push(Mark { tool: Tool::Text, points: vec![e.pos], color: e.color, width: e.width, text, basis: None });
                 self.layers.text_sel = Some((id, l.marks.len() - 1));
                 self.layers.active = Some(id);
             }
@@ -800,7 +832,7 @@ impl App {
     fn palette_contents(&mut self, ui: &mut Ui) {
         let tr = self.tr();
         ui.spacing_mut().item_spacing = vec2(2.0, 6.0);
-        let width = 7.0 * 34.0 + 6.0 * 2.0;
+        let width = 8.0 * 34.0 + 7.0 * 2.0;
         // Grip, undo / redo, close.
         ui.horizontal(|ui| {
             ui.set_width(width);
@@ -838,6 +870,7 @@ impl App {
                 (Tool::Arrow, Icon::Arrow, tr.tool_arrow),
                 (Tool::Rect, Icon::Rect, tr.tool_rect),
                 (Tool::Ellipse, Icon::Ellipse, tr.tool_ellipse),
+                (Tool::Basis, Icon::Basis, tr.tool_basis),
                 (Tool::Text, Icon::Text, tr.tool_text),
                 (Tool::Eraser, Icon::Eraser, tr.tool_eraser),
             ] {
@@ -846,30 +879,59 @@ impl App {
                 }
             }
         });
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 3.0;
-            for c in PALETTE {
-                let (r, resp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
-                let p = ui.painter();
-                if self.layers.color == c {
-                    p.circle_stroke(r.center(), 11.0, Stroke::new(2.0, TEXT));
-                } else if resp.hovered() {
-                    p.circle_stroke(r.center(), 11.0, Stroke::new(1.0, TEXT_DIM));
+        // A basis has the colours of its axes: whose axes they are instead, and what each is there.
+        if self.layers.tool == Tool::Basis {
+            let now = self.basis_system();
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for system in System::ALL {
+                    let tip = match system {
+                        System::Unreal => tr.basis_unreal,
+                        System::Unity => tr.basis_unity,
+                        System::Blender => tr.basis_blender,
+                        System::Maya => tr.basis_maya,
+                    };
+                    if widgets::chip(ui, system.name(), now == system).on_hover_text(tip).clicked() {
+                        self.set_basis_system(system);
+                    }
                 }
-                p.circle_filled(r.center(), 8.0, color32(c));
-                p.circle_stroke(r.center(), 8.0, Stroke::new(1.0, Color32::from_white_alpha(40)));
-                if resp.on_hover_text(tr.color).on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                    self.layers.color = c;
-                    self.restyle_text(Some(c), None);
+            });
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                ui.add_space(2.0);
+                for (i, word) in now.directions(tr.basis_axis_words).into_iter().enumerate() {
+                    let text = format!("{} {word}", crate::basis::NAMES[i]);
+                    ui.label(egui::RichText::new(text).font(semibold(13.0)).color(color32(crate::basis::COLORS[i])));
                 }
-            }
-            ui.add_space(2.0);
-            let mut c = color32(self.layers.color);
-            if ui.color_edit_button_srgba(&mut c).on_hover_text(tr.custom_color).changed() {
-                self.layers.color = c.to_srgba_unmultiplied();
-                self.restyle_text(Some(self.layers.color), None);
-            }
-        });
+                let hand = if now.is_left() { tr.basis_left } else { tr.basis_right };
+                ui.label(egui::RichText::new(hand).font(regular(12.0)).color(TEXT_DIM));
+            });
+        } else {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                for c in PALETTE {
+                    let (r, resp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
+                    let p = ui.painter();
+                    if self.layers.color == c {
+                        p.circle_stroke(r.center(), 11.0, Stroke::new(2.0, TEXT));
+                    } else if resp.hovered() {
+                        p.circle_stroke(r.center(), 11.0, Stroke::new(1.0, TEXT_DIM));
+                    }
+                    p.circle_filled(r.center(), 8.0, color32(c));
+                    p.circle_stroke(r.center(), 8.0, Stroke::new(1.0, Color32::from_white_alpha(40)));
+                    if resp.on_hover_text(tr.color).on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                        self.layers.color = c;
+                        self.restyle_text(Some(c), None);
+                    }
+                }
+                ui.add_space(2.0);
+                let mut c = color32(self.layers.color);
+                if ui.color_edit_button_srgba(&mut c).on_hover_text(tr.custom_color).changed() {
+                    self.layers.color = c.to_srgba_unmultiplied();
+                    self.restyle_text(Some(self.layers.color), None);
+                }
+            });
+        }
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             for (i, &px) in SIZES.iter().enumerate() {
@@ -890,20 +952,31 @@ impl App {
                 if resp.on_hover_text(tr.thickness).on_hover_cursor(CursorIcon::PointingHand).clicked() {
                     self.layers.size = i;
                     self.restyle_text(None, Some(i));
+                    self.restyle_basis(i);
+                }
+            }
+            if self.layers.tool == Tool::Basis {
+                ui.add_space(8.0);
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if widgets::chip(ui, "0°", false).on_hover_text(tr.basis_reset_turn).clicked() {
+                    self.reset_basis(false);
+                }
+                if widgets::chip(ui, tr.basis_reset, false).on_hover_text(tr.basis_reset_tip).clicked() {
+                    self.reset_basis(true);
                 }
             }
         });
     }
 
     fn add_layer(&mut self, slot: usize) {
-        let Some(info) = self.slots[slot].info() else { return };
+        if self.slots[slot].info().is_none() {
+            return;
+        }
         let frame = self.slots[slot].frame_no().unwrap_or(0);
-        let len = (NEW_LAYER_SECONDS / info.frame_dur()).round().max(1.0) as i64;
-        let to = (frame + len - 1).min(info.last_frame()).max(frame);
         self.layers.checkpoint();
         let id = self.layers.next_id;
         self.layers.next_id += 1;
-        self.layers.list.push(Layer::new(id, slot, frame, to));
+        self.layers.list.push(Layer::new(id, slot, frame, frame));
         self.select_layer(id);
     }
 
@@ -1012,10 +1085,11 @@ impl App {
             });
         }
         // An agent is around: the user can hand the comments over.
-        if self.agent_active() && n > 0 {
+        if self.can_hand_off() && n > 0 {
             let sent = self.agent.sent_at.is_some_and(|t| t.elapsed().as_secs_f32() < 3.0);
-            let label = if sent { tr.sent } else { tr.send_agent };
-            let g = ui.painter().layout_no_wrap(label.to_owned(), semibold(12.0), ACCENT_TEXT);
+            let (label, tip) = self.hand_off_label();
+            let label = if sent { tr.sent.to_owned() } else { label };
+            let g = ui.painter().layout_no_wrap(label, semibold(12.0), ACCENT_TEXT);
             let w = g.size().x + 20.0;
             let right = (span.0 - 10.0).max(plus.right() + 8.0 + w);
             let r = Rect::from_min_size(pos2(right - w, hr.center().y - 11.0), vec2(w, 22.0));
@@ -1023,8 +1097,8 @@ impl App {
             let p = ui.painter();
             p.rect_filled(r, 6.0, if resp.hovered() { ACCENT.gamma_multiply(0.32) } else { ACCENT.gamma_multiply(0.2) });
             p.galley(r.center() - g.size() / 2.0, g, ACCENT_TEXT);
-            if resp.on_hover_text(tr.send_agent_tip).on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                self.send_to_agent();
+            if resp.on_hover_text(tip).on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                self.send_to_agent(ui.ctx());
             }
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
         }
@@ -1083,7 +1157,7 @@ impl App {
         widgets::badge(p, pos2(left.left() + 12.0, cy), 7.0, layer.slot);
         let name = if layer.name.is_empty() { fill(tr.layer_n, &[&(index + 1)]) } else { layer.name.clone() };
         // The name up to the buttons, cut with an ellipsis; the frames after it while they fit.
-        let range_g = p.layout_no_wrap(format!("{}–{}", layer.from, layer.to), regular(12.0), TEXT_FAINT);
+        let range_g = p.layout_no_wrap(layer.frames(), regular(12.0), TEXT_FAINT);
         let room = (left.right() - 80.0 - (left.left() + 26.0)).max(0.0);
         let font = if active { semibold(13.0) } else { regular(13.0) };
         let full_w = p.layout_no_wrap(name.clone(), font.clone(), TEXT).size().x;
@@ -1101,7 +1175,7 @@ impl App {
         }
         let name_rect = Rect::from_min_max(pos2(left.left(), row.top()), pos2(left.right() - 76.0, row.bottom()));
         let name_resp = ui.interact(name_rect, Id::unique(("layer-name", id)), Sense::click());
-        let name_resp = if cut { name_resp.on_hover_text(format!("{name}\n{}–{}", layer.from, layer.to)) } else { name_resp };
+        let name_resp = if cut { name_resp.on_hover_text(format!("{name}\n{}", layer.frames())) } else { name_resp };
         if name_resp.clicked() {
             self.layers.active = Some(id);
         }
@@ -1232,7 +1306,14 @@ impl App {
 
         if resp.drag_started() {
             if let Some(o) = ui.input(|i| i.pointer.press_origin()) {
-                if let Some(grab) = grab_at(o.x) {
+                // A range too narrow to aim at an end (a comment on one frame): the way it is
+                // dragged says which end.
+                let way = ui.input(|i| i.pointer.latest_pos()).map_or(0.0, |p| p.x - o.x);
+                let grab = match grab_at(o.x) {
+                    Some(Grab::From | Grab::To) if xb - xa < 12.0 && way != 0.0 => Some(if way > 0.0 { Grab::To } else { Grab::From }),
+                    g => g,
+                };
+                if let Some(grab) = grab {
                     self.layers.checkpoint();
                     self.layers.drag = Some(RangeDrag { id, grab, from: layer.from, to: layer.to, t0: t_of(o.x) });
                 }

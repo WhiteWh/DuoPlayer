@@ -475,7 +475,7 @@ impl App {
     /// over B the outline and words of a beat lost or broken), while it plays and while it waits.
     pub(super) fn compare_follow(&self, cut: std::sync::Arc<Cut>, idx: usize) -> crate::export::Follow {
         let rgba = |c: Color32| [c.r(), c.g(), c.b(), 255];
-        let text = |at: [f32; 2], color: [u8; 4], size: f32, t: String| Mark { tool: Tool::Text, points: vec![at], color, width: size, text: t };
+        let text = |at: [f32; 2], color: [u8; 4], size: f32, t: String| Mark { tool: Tool::Text, points: vec![at], color, width: size, text: t, basis: None };
         let marks = (0..cut.pieces.len())
             .map(|k| {
                 [false, true].map(|waits| {
@@ -483,7 +483,7 @@ impl App {
                     // comments, which mostly start at the left.
                     let mut out = vec![text([0.99, 0.025], rgba(SLOT_COLORS[idx]), 0.04, format!("{} {}", SLOT_NAMES[idx], self.piece_tag(&cut, k, idx, waits)))];
                     if let Some((color, _, words)) = self.piece_alert(&cut, k).filter(|_| idx == 1) {
-                        out.push(Mark { tool: Tool::Rect, points: vec![[0.004, 0.006], [0.996, 0.994]], color: rgba(color), width: 0.008, text: String::new() });
+                        out.push(Mark { tool: Tool::Rect, points: vec![[0.004, 0.006], [0.996, 0.994]], color: rgba(color), width: 0.008, text: String::new(), basis: None });
                         let lines = words.lines().count() as f32;
                         out.push(text([0.03, (0.93 - lines * 0.05).max(0.1)], rgba(color), 0.036, words));
                     }
@@ -1227,7 +1227,7 @@ impl App {
             .map(|m| text_bottom(m, aspect))
             .fold(0.0f32, f32::max);
         let y = if bottom > 0.0 { (bottom + 0.012).min(0.9) } else { 0.06 };
-        let mark = Mark { tool: Tool::Text, points: vec![[0.04, y]], color: self.layers.color, width: 0.04, text: text.to_owned() };
+        let mark = Mark { tool: Tool::Text, points: vec![[0.04, y]], color: self.layers.color, width: 0.04, text: text.to_owned(), basis: None };
         self.add_comment_layer(slot, r[0], r[1], &id);
         if let Some(l) = self.layers.list.last_mut() {
             l.name = name;

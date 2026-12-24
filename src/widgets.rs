@@ -30,6 +30,8 @@ pub enum Icon {
     Arrow,
     Rect,
     Ellipse,
+    /// Three axes from one point.
+    Basis,
     Eraser,
     Undo,
     Redo,
@@ -297,6 +299,17 @@ pub fn paint_icon(p: &Painter, c: Pos2, s: f32, icon: Icon, color: Color32) {
                 })
                 .collect();
             p.add(Shape::closed_line(pts, thin));
+        }
+        Icon::Basis => {
+            let o = at(-0.15, 0.2);
+            for (tip, a, b) in [
+                (at(-0.15, -0.95), at(-0.42, -0.6), at(0.12, -0.6)),
+                (at(0.95, 0.55), at(0.72, 0.17), at(0.5, 0.67)),
+                (at(-0.9, 0.85), at(-0.8, 0.42), at(-0.45, 0.82)),
+            ] {
+                p.line_segment([o, tip], thin);
+                p.add(Shape::line(vec![a, tip, b], thin));
+            }
         }
         Icon::Eraser => {
             let body = vec![at(-0.2, -0.75), at(0.85, 0.3), at(0.3, 0.85), at(-0.75, -0.2)];

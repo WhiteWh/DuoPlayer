@@ -6,6 +6,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::basis::Basis;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Tool {
@@ -17,6 +19,8 @@ pub enum Tool {
     Eraser,
     /// A text comment: `points[0]` is the top left of its box.
     Text,
+    /// A 3D basis with a box. Only what is picked in the tools: the mark has its `basis`.
+    Basis,
 }
 
 /// One drawn shape.
@@ -32,6 +36,10 @@ pub struct Mark {
     /// The comment of a text mark.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub text: String,
+    /// It is a 3D basis: a pen stroke with no points for versions that do not know them, which
+    /// draw nothing and still read the rest of the file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub basis: Option<Basis>,
 }
 
 /// A text comment sits on a dark rounded box: padding and corner radius in font sizes.
@@ -66,6 +74,13 @@ pub struct Layer {
     /// The beat it is about (see `crate::beats`), if any.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub beat: String,
+    /// What it said when it was last handed over for fixes (see `Layer::says`); 0: never.
+    #[serde(default, skip_serializing_if = "never")]
+    pub sent: u32,
+}
+
+fn never(sent: &u32) -> bool {
+    *sent == 0
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,7 +129,12 @@ fn yes() -> bool {
 
 impl Layer {
     pub fn new(id: u64, slot: usize, from: i64, to: i64) -> Self {
-        Self { id, slot, name: String::new(), from, to, visible: true, marks: Vec::new(), author: String::new(), state: State::Open, replies: Vec::new(), beat: String::new() }
+        Self { id, slot, name: String::new(), from, to, visible: true, marks: Vec::new(), author: String::new(), state: State::Open, replies: Vec::new(), beat: String::new(), sent: 0 }
+    }
+
+    /// Its frames, as text: "12–40", or "12".
+    pub fn frames(&self) -> String {
+        if self.from == self.to { self.from.to_string() } else { format!("{}–{}", self.from, self.to) }
     }
 
     pub fn shown_at(&self, frame: i64) -> bool {
@@ -132,6 +152,45 @@ impl Layer {
             _ => {}
         }
         self.state = state;
+        // Opened again later, it is to be handed over again.
+        self.sent = 0;
+    }
+
+    /// A number for what the person says with it: where it is, the drawing, the text, their
+    /// answers. Another number when any of it changes; never 0.
+    pub fn says(&self) -> u32 {
+        let mut h: u32 = 0x811c_9dc5;
+        let mut add = |bytes: &[u8]| {
+            for b in bytes.iter().chain(&[0xff]) {
+                h = (h ^ *b as u32).wrapping_mul(0x0100_0193);
+            }
+        };
+        add(&self.from.to_le_bytes());
+        add(&self.to.to_le_bytes());
+        add(self.name.as_bytes());
+        for m in &self.marks {
+            add(&[m.tool as u8]);
+            add(m.text.as_bytes());
+            for p in &m.points {
+                add(&p[0].to_bits().to_le_bytes());
+                add(&p[1].to_bits().to_le_bytes());
+            }
+            if let Some(b) = &m.basis {
+                for v in b.at.iter().chain(b.axes.iter().flatten()).chain(&b.min).chain(&b.max) {
+                    add(&v.to_bits().to_le_bytes());
+                }
+                add(&[b.system as u8]);
+            }
+        }
+        for r in self.replies.iter().filter(|r| r.author.is_empty()) {
+            add(r.text.as_bytes());
+        }
+        h.max(1)
+    }
+
+    /// Whether it is to be fixed and not handed over yet, as it is now.
+    pub fn is_news(&self) -> bool {
+        self.state.is_open() && (self.sent == 0 || self.sent != self.says())
     }
 }
 
@@ -139,6 +198,51 @@ impl Layer {
 pub struct Path {
     pub points: Vec<[f32; 2]>,
     pub closed: bool,
+}
+
+impl Path {
+    /// Whether `p` is within `r` of it.
+    pub fn near(&self, p: [f32; 2], r: f32) -> bool {
+        segments(self).any(|(a, b)| dist_to_segment(p, a, b) <= r)
+    }
+}
+
+/// What of a mark is drawn in one colour, in pixels.
+pub struct Part {
+    pub paths: Vec<Path>,
+    pub color: [u8; 4],
+    /// Line width.
+    pub width: f32,
+    /// The paths are convex shapes to fill, not lines.
+    pub fill: bool,
+    /// It is a letter centred at this x: it does not turn in a mirrored view.
+    pub letter: Option<f32>,
+}
+
+impl Part {
+    pub fn lines(paths: Vec<Path>, color: [u8; 4], width: f32) -> Self {
+        Self { paths, color, width, fill: false, letter: None }
+    }
+
+    pub fn filled(points: Vec<[f32; 2]>, color: [u8; 4]) -> Self {
+        Self { paths: vec![Path { points, closed: true }], color, width: 0.0, fill: true, letter: None }
+    }
+}
+
+/// How deep `p` is inside a convex shape, in pixels; negative outside.
+pub fn inside(shape: &[[f32; 2]], p: [f32; 2]) -> f32 {
+    let n = shape.len();
+    if n < 3 {
+        return f32::MIN;
+    }
+    let side = |i: usize| (shape[i], shape[(i + 1) % n]);
+    let area: f32 = (0..n).map(side).map(|(a, b)| a[0] * b[1] - b[0] * a[1]).sum();
+    let turn = if area < 0.0 { -1.0 } else { 1.0 };
+    (0..n).map(side).fold(f32::MAX, |d, (a, b)| {
+        let (ex, ey) = (b[0] - a[0], b[1] - a[1]);
+        let len = (ex * ex + ey * ey).sqrt();
+        if len < 1e-4 { d } else { d.min(turn * (ex * (p[1] - a[1]) - ey * (p[0] - a[0])) / len) }
+    })
 }
 
 impl Mark {
@@ -160,8 +264,24 @@ impl Mark {
         text_wrap(at, w, self.font_px(h))
     }
 
+    /// A 3D basis; `width` as of other marks.
+    pub fn of_basis(basis: Basis, width: f32) -> Self {
+        Self { tool: Tool::Pen, points: Vec::new(), color: [255; 4], width, text: String::new(), basis: Some(basis) }
+    }
+
+    /// The mark in pixels, back to front, for a video drawn in a `size` box at the origin.
+    pub fn parts(&self, size: [f32; 2]) -> Vec<Part> {
+        match &self.basis {
+            Some(b) => b.parts(size, self.width_px(size[1])),
+            None => vec![Part::lines(self.paths(size), self.color, self.width_px(size[1]))],
+        }
+    }
+
     /// The outline of the mark in pixels, for a video drawn in a `size` box at the origin.
     pub fn paths(&self, size: [f32; 2]) -> Vec<Path> {
+        if let Some(b) = &self.basis {
+            return b.lines(size);
+        }
         let px = |p: [f32; 2]| [p[0] * size[0], p[1] * size[1]];
         let pts: Vec<[f32; 2]> = self.points.iter().copied().map(px).collect();
         let open = |points| Path { points, closed: false };
@@ -170,8 +290,8 @@ impl Mark {
         }
         let (a, b) = (pts[0], *pts.last().unwrap());
         match self.tool {
-            // Drawn as text, not as lines.
-            Tool::Text => Vec::new(),
+            // Drawn as text, not as lines; a basis was drawn above.
+            Tool::Text | Tool::Basis => Vec::new(),
             Tool::Pen | Tool::Eraser => vec![open(pts)],
             Tool::Line => vec![open(vec![a, b])],
             Tool::Arrow => {
@@ -217,7 +337,7 @@ impl Mark {
     /// Whether the point `p` (pixels, same space as `paths`) touches the mark.
     pub fn hit(&self, size: [f32; 2], p: [f32; 2], slack: f32) -> bool {
         let r = self.width_px(size[1]) / 2.0 + slack;
-        self.paths(size).iter().any(|path| segments(path).any(|(a, b)| dist_to_segment(p, a, b) <= r))
+        self.paths(size).iter().any(|path| path.near(p, r))
     }
 }
 
@@ -247,14 +367,14 @@ fn dist_to_segment(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
 pub fn rasterize(marks: &[&Mark], canvas: &mut [u8], canvas_w: usize, canvas_h: usize, rect: [f32; 4]) {
     let [rx, ry, rw, rh] = rect;
     let mut mask: Vec<f32> = Vec::new();
-    for mark in marks {
-        let radius = mark.width_px(rh) / 2.0;
-        let paths: Vec<Path> = mark
-            .paths([rw, rh])
+    for part in marks.iter().flat_map(|m| m.parts([rw, rh])) {
+        let radius = part.width / 2.0;
+        let paths: Vec<Path> = part
+            .paths
             .into_iter()
             .map(|p| Path { points: p.points.iter().map(|q| [q[0] + rx, q[1] + ry]).collect(), closed: p.closed })
             .collect();
-        // Bounding box of the mark, clipped to the video and the canvas.
+        // Its bounding box, clipped to the video and the canvas.
         let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
         for q in paths.iter().flat_map(|p| p.points.iter()) {
             x0 = x0.min(q[0]);
@@ -276,6 +396,13 @@ pub fn rasterize(marks: &[&Mark], canvas: &mut [u8], canvas_w: usize, canvas_h: 
         // Coverage of each segment's capsule; the mask keeps the maximum, so overlapping
         // segments of one mark do not darken.
         for path in &paths {
+            if part.fill {
+                for (i, m) in mask.iter_mut().enumerate() {
+                    let q = [(bx0 + i % bw) as f32 + 0.5, (by0 + i / bw) as f32 + 0.5];
+                    *m = m.max((inside(&path.points, q) + 0.5).clamp(0.0, 1.0));
+                }
+                continue;
+            }
             for (a, b) in segments(path) {
                 let sx0 = ((a[0].min(b[0]) - pad).floor().max(bx0 as f32) as usize).min(bx1);
                 let sy0 = ((a[1].min(b[1]) - pad).floor().max(by0 as f32) as usize).min(by1);
@@ -293,7 +420,7 @@ pub fn rasterize(marks: &[&Mark], canvas: &mut [u8], canvas_w: usize, canvas_h: 
                 }
             }
         }
-        let [cr, cg, cb, ca] = mark.color.map(f32::from);
+        let [cr, cg, cb, ca] = part.color.map(f32::from);
         let alpha = ca / 255.0;
         for y in 0..bh {
             let row = &mut canvas[((by0 + y) * canvas_w + bx0) * 4..((by0 + y) * canvas_w + bx1) * 4];
@@ -321,10 +448,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn handed_over_until_it_says_something_else() {
+        let mut l = Layer::new(1, 0, 10, 20);
+        assert!(l.is_news());
+        l.sent = l.says();
+        assert!(!l.is_news());
+        // An agent's answer is not the person's news; the person's is.
+        l.replies.push(Reply { author: "agent".into(), text: "which hand?".into() });
+        assert!(!l.is_news());
+        l.replies.push(Reply { author: String::new(), text: "the left one".into() });
+        assert!(l.is_news());
+        l.sent = l.says();
+        l.to = 25;
+        assert!(l.is_news());
+        // Fixed, then opened again: to hand over again.
+        l.sent = l.says();
+        l.set_state(State::Fixed);
+        assert!(!l.is_news());
+        l.set_state(State::Open);
+        assert!(l.is_news());
+    }
+
+    #[test]
     fn rasterizes_a_line_inside_the_video_only() {
         let (w, h) = (40, 20);
         let mut canvas = vec![0u8; w * h * 4];
-        let mark = Mark { tool: Tool::Line, points: vec![[0.0, 0.5], [1.0, 0.5]], color: [255, 0, 0, 255], width: 0.2, text: String::new() };
+        let mark = Mark { tool: Tool::Line, points: vec![[0.0, 0.5], [1.0, 0.5]], color: [255, 0, 0, 255], width: 0.2, text: String::new(), basis: None };
         // The video occupies the right half.
         rasterize(&[&mark], &mut canvas, w, h, [20.0, 0.0, 20.0, 20.0]);
         let px = |x: usize, y: usize| &canvas[(y * w + x) * 4..(y * w + x) * 4 + 3];
@@ -334,8 +483,38 @@ mod tests {
     }
 
     #[test]
+    fn a_basis_is_drawn_in_the_colours_of_its_axes() {
+        let (w, h) = (400, 400);
+        let mark = Mark::of_basis(Basis::new([0.5, 0.5], Default::default()), 12.0 / 1080.0);
+        let mut canvas = vec![0u8; w * h * 4];
+        rasterize(&[&mark], &mut canvas, w, h, [0.0, 0.0, w as f32, h as f32]);
+        for (i, c) in crate::basis::COLORS.iter().enumerate() {
+            let n = canvas.chunks_exact(4).filter(|p| p[..3] == c[..3]).count();
+            assert!(n > 60, "axis {i}: {n} pixels");
+        }
+        // Nothing far from it, and nothing outside the video.
+        assert!(canvas[..w * 4 * 40].iter().all(|v| *v == 0));
+        assert!(mark.hit([400.0, 400.0], [200.0, 200.0], 2.0) && !mark.hit([400.0, 400.0], [20.0, 20.0], 2.0));
+    }
+
+    #[test]
+    fn a_basis_does_not_break_files_for_older_versions() {
+        let mark = Mark::of_basis(Basis::new([0.25, 0.5], Default::default()), 0.01);
+        let v = serde_json::to_value(&mark).unwrap();
+        // What a version without it reads: a stroke with no points.
+        assert_eq!((v["tool"].as_str(), v["points"].as_array().map(Vec::len)), (Some("pen"), Some(0)));
+        assert_eq!(serde_json::from_value::<Mark>(v).unwrap(), mark);
+        // Turned, it says something else.
+        let mut l = Layer::new(1, 0, 5, 5);
+        l.marks.push(mark);
+        let was = l.says();
+        l.marks[0].basis.as_mut().unwrap().rotate([0.0, 0.0, 1.0], 0.2);
+        assert_ne!(l.says(), was);
+    }
+
+    #[test]
     fn eraser_hits_near_the_stroke() {
-        let mark = Mark { tool: Tool::Rect, points: vec![[0.1, 0.1], [0.9, 0.9]], color: [0; 4], width: 0.01, text: String::new() };
+        let mark = Mark { tool: Tool::Rect, points: vec![[0.1, 0.1], [0.9, 0.9]], color: [0; 4], width: 0.01, text: String::new(), basis: None };
         assert!(mark.hit([100.0, 100.0], [10.0, 50.0], 2.0));
         assert!(!mark.hit([100.0, 100.0], [50.0, 50.0], 2.0));
     }
